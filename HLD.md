@@ -82,6 +82,7 @@ Opcode space is partitioned:
 * `0x0009` `OP_REM_ACCESS`
 * `0x000A` `OP_CREATE`
 * `0x000B` `OP_DELETE`
+* `0x000C` `OP_EXECUTE`
 * `0x0021` `OP_READ_TICKET`
 * `0x0022` `OP_WRITE_TICKET`
 * `0x0023` `OP_STREAM_TICKET`
@@ -180,7 +181,7 @@ Opcode space is partitioned:
 
 ### 6.1 Structured logs
 
-All components MUST log per-request lines with at least: timestamp, side (NS/SS/Client), `corr_id`, opcode name/number, user (if any), `file_id` (if any), `server_id` (if any), latency, result.
+All components MUST log per-request lines with at least: timestamp, side (NS/SS/Client), `corr_id`, opcode name/number, user (if any), `file_id` (if any), `server_id` (if any), source IP/port, destination IP/port, latency, result.
 
 ### 6.2 Error codes (universal and **extensible**)
 
@@ -190,6 +191,7 @@ All components MUST log per-request lines with at least: timestamp, side (NS/SS/
 | 1001 | BAD_REQUEST         |
 | 1002 | VERSION_UNSUPPORTED |
 | 1101 | UNAUTHORIZED        |
+| 1102 | SESSION_EXPIRED     |
 | 1103 | FORBIDDEN           |
 | 1204 | NOT_FOUND           |
 | 1205 | NAME_EXISTS         |
@@ -547,6 +549,7 @@ Same as READ but opcode `OP_CLIENT_STREAM`; SS sends `ClientStreamWord` every **
 
 * For each replica target: send `OP_SS_SYNC_REQUEST{file_id, primary_server_id, sync_ticket}` (ticket has `op=SYNC` and `aud=primary`).
 * Accept `OP_SS_SYNC_RESULT` upon completion.
+* NS MUST only issue `OP_SS_SYNC_REQUEST` when the Primary SS is healthy (recent heartbeat within the configured miss threshold). Otherwise, queue or retry later.
 
 ---
 
@@ -586,6 +589,7 @@ Same as READ but opcode `OP_CLIENT_STREAM`; SS sends `ClientStreamWord` every **
 
 ## 13) Replication Workflow (normative)
 
+0. Precondition: Primary SS is healthy with a recent heartbeat (within configured tolerance). If not, NS defers issuing sync.
 1. **NS** decides to sync `file_id` from **Primary** to **Replica**.
 2. NS issues `SYNC` ticket (equivalent to READ ticket) with `aud=Primary SS`.
 3. NS sends `OP_SS_SYNC_REQUEST{file_id, primary_server_id, sync_ticket}` to **Replica SS**.
