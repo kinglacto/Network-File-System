@@ -51,7 +51,6 @@
 
 * **Acceptor thread** for both listeners.
 * **N worker threads** with `epoll` (one pool can service both listeners).
-* **Per-thread InboundQ/OutboundQ** as in NS; but SS typically uses them for internal work handoff and backpressure (e.g., WAL fsync).
 * **Busy metric**:
 
   * Maintain atomic `busy` count of active client operations on SS-Client listener.
