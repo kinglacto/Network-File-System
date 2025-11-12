@@ -558,7 +558,7 @@ Same as READ but opcode `OP_CLIENT_STREAM`; SS sends `ClientStreamWord` every **
 ## 11) SS Functional Contract
 
 1. **Persistent store** per `file_id`: UTF-8 text, metadata, and WAL enabling crash recovery & `UNDO`.
-2. **Registration**: on boot, connect to NS control; send `OP_SS_REGISTER` incl. SS-Client and SS-Control addresses/ports, basic `auth_id`, and initial catalog.
+2. **Registration**: on boot, connect to NS control; send `OP_SS_REGISTER` incl. SS-Client and SS-Control addresses/ports, and initial catalog.
 3. **Heartbeat**: periodically send `OP_SS_HEARTBEAT{free_bytes, files, busy}`.
 4. **Data ops (Client/Replica as “client”)**:
 
