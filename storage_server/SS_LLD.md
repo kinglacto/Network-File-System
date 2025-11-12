@@ -1,19 +1,19 @@
 # Storage Server Low‑Level Design (SS_LLD)
 
-Scope: This document specifies the Storage Server (SS) design for this project. It follows the HLD and LLD_pointers.md for transport, threading, opcodes and behaviors, while adopting the SS‑specific file layout and algorithms as requested. Where conflicts exist, this plan takes precedence. No code in this document — only design ready for implementation.
+Scope: This document specifies the Storage Server (SS) design for this project. It follows the HLD and LLD_pointers.md for transport, opcodes and behaviors, while adopting the SS‑specific file layout and algorithms as requested. Where conflicts exist, this plan takes precedence. No code in this document — only design ready for implementation.
 
 Key compliance anchors
 - Transport/wire: HLD Rev. B header (34 bytes), protobuf v3, opcodes and CorrId semantics.
 - Security: JWT tickets minted by Name Server (NS). SS validates signature and claims.
 - Data plane: Exactly 1 operation per TCP connection; SS closes on terminal response.
 - Concurrency: Sentence‑level exclusive locks; reads always allowed.
-- Logging: Include timestamp, role, corr_id, opcode, user, file_id, server_id, source IP/port, destination IP/port, latency, result.
+- Logging: REQUIRED. Include timestamp, role, corr_id, opcode, user, file_id, server_id, source IP/port, destination IP/port, latency, result. Persist under `logs/` and also emit to stdout.
 - Error codes: Use existing codes (OK, BAD_REQUEST, UNAUTHORIZED, FORBIDDEN, NOT_FOUND, NAME_EXISTS, FILE_LOCKED, CONFLICT, SS_UNAVAILABLE, STREAM_INTERRUPTED, EXECUTION_FAILED, SESSION_EXPIRED, INTERNAL_ERROR, NOT_IMPLEMENTED). If new codes become necessary during implementation, surface them to the user for manual addition.
 
 Contents
 1) Process Model & Listeners
 2) On‑Disk Layout (root, per‑file directories, global mapping)
-3) Threading Model & Queues
+3) Threading Model
 4) In‑Memory Structures (Piece Tree, caches, locks, sessions)
 5) Tokenization & Sentence Indexing
 6) Control Plane (NS⇄SS) Handlers
@@ -25,6 +25,7 @@ Contents
 12) Logging, Metrics & Heartbeats
 13) Configuration & Limits
 14) Security & Validation
+15) Thread Pseudocode (Acceptor, Worker)
 
 ## 1) Process Model & Listeners
 
@@ -37,192 +38,198 @@ Contents
 
 ## 2) On‑Disk Layout
 
-Root directory: a single directory passed on SS startup (e.g., `/var/ss/data`). Everything the SS owns lives here.
+Root directory: a single directory passed on SS startup (for example `/var/ss/data`). Everything the SS owns lives here.
 
 Global files in root
-- `files.map` (persistent mapping): file_id → filename. Simple JSON lines or SQLite (implementation choice). Must be durable and updated atomically on create/delete/rename (rename not required by spec — filenames are globally unique and immutable).
-- `server.meta` (optional): SS assigned server_id, control and client endpoints, format version.
-- `logs/` (optional): text or structured logs if also written to disk.
+- `files.map` (JSON, REQUIRED): persistent mapping of file_id to filename. Format: single JSON object mapping stringified decimal `file_id` to `filename`. Example: `{ "1001": "report.txt", "1002": "notes.md" }`. Updates must be atomic via write‑to‑temp and rename.
+- `server.meta` (JSON, REQUIRED): stores `{ server_id: u64, free_bytes: u64, files_count: u64, busy: u64 }`. Update on startup and every heartbeat.
+- `logs/` (REQUIRED): directory for rotated structured logs. Must exist at boot.
 
 Per‑file directories (one directory per file): `<root>/<file_id>/`
-- `original.txt` — current base text (UTF‑8). Reads always derive from original + append, not append alone.
-- `append.txt` — append buffer for edited/new sentences (UTF‑8). Contains only newly written sentence bytes from commits after CREATE or post‑compaction.
-- `.metadata` — metadata file for this file_id (owner username, counts, version, timestamps, placements optional). No ACLs stored here.
-- `.idx` — linear sentence index persisted to disk. Stores, in order, the sentence piece ranges (buffer=original|append, start_byte, end_byte inclusive/exclusive), and optionally word and char counts per sentence. Acts as serialized leaves of the piece tree. The file is rewritten (or delta‑patched) on flush/eviction/commit.
-- `.journal` — latest change journal (WAL): sufficient to revert the last committed change (supports single‑level UNDO per spec). Durable and fsynced on commit/undo.
-- `checkpoints/` (optional bonus): snapshot files by tag, e.g., `checkpoints/<tag>.snap` if bonus features are implemented.
+- `original.txt` — base text (UTF‑8). Reads and streams are reconstructed by traversing the piece tree and reading from `original.txt` and `append.txt` in order.
+- `append.txt` — append buffer for edited or new sentences (UTF‑8). Contains only newly written sentence bytes from commits after CREATE or post‑compaction.
+- `.metadata` — metadata file for this file_id with fields `{ file_id, filename, owner, size_bytes, word_count, char_count, created_unix, updated_unix, last_access_unix, version, next_sentence_id }`. No ACLs stored here.
+- `.idx` — linear sentence index persisted to disk. Stores ordered entries of `{ sentence_id, buffer (ORIGINAL|APPEND), start_byte, end_byte_inclusive, word_count, char_count }`. Acts as serialized leaves of the piece tree. Rewritten atomically on eviction or commit.
+- `.journal` — latest change journal (WAL): sufficient to revert the last committed change (single‑level UNDO). Durable and fsynced on commit and undo.
+- `checkpoints/` (REQUIRED): snapshot files by tag, named `checkpoints/<tag>.snap`.
 
 Atomicity patterns
 - Write to temp (`.tmp`) then rename for `.metadata` and `.idx` updates.
-- Append `.journal` synchronously; consider size rotation, but keep the last change available.
+- Append `.journal` synchronously and fsync on commit and undo. Maintain only the latest change in `.journal` by truncating after undo.
 
-## 3) Threading Model & Queues
+## 3) Threading Model
 
-- One acceptor thread for both listeners; N worker threads with epoll.
-- Per worker:
-  - InboundQ and OutboundQ (lock‑free MPSC if possible).
-  - Outbound rings per FD for backpressure; enable EPOLLOUT when needed.
-- Busy metric: atomic counter of active data ops (increment after JWT validation, decrement on final response/close). Included in heartbeats to NS.
-- Session routing: Track (fd, CorrId) → write session state. All WRITE_BEGIN/APPLY/COMMIT frames for a given fd must reuse the same CorrId; otherwise respond CONFLICT.
+- One acceptor thread for both listeners; N worker threads with epoll using EPOLLIN only.
+- No per‑worker inbound or outbound queues. Each worker owns its accepted sockets and processes them synchronously within its event loop.
+- Writes use non‑blocking send with a write loop. If a write returns `EAGAIN`, retry on the next loop iteration. EPOLLOUT is not used.
+- Mapping of sockets to workers uses round‑robin on accept, recorded in a global `fd → worker_id` table.
+- Busy metric: atomic counter of active data ops on the SS‑Client listener (increment after JWT validation and before processing; decrement on terminal response and close). Included in heartbeats to NS and recorded in `server.meta`.
+- Session routing: Track `(fd, CorrId) → write_session_state`. All WRITE_BEGIN/APPLY/COMMIT frames for a given fd must reuse the same CorrId; otherwise respond CONFLICT.
 
 ## 4) In‑Memory Structures
 
 4.1 LRU Cache of Piece Trees (PT)
 - Global LRU cache keyed by `file_id` → `PieceTree*`. Capacity configurable. Eviction only if the file has no active sentence locks and is not in a write session.
-- When a file is first accessed (read or write), if not cached, build PT with an O(N) scan: parse delimiters in original and (if present) append, then build leaves reflecting sentence ranges. PT leaves are also persisted to `.idx` on eviction/flush.
-- PT compliance with plan: leaves form a linked list of sentence nodes in order; internal nodes keep counts (subtree sentence count, total words, total chars) for log(n) rank/select.
+- When a file is first accessed (read or write), if not cached:
+  - If `append.txt` is empty, build PT with an O(N) scan of `original.txt` only and produce leaves reflecting sentence ranges.
+  - If `append.txt` is not empty, build PT strictly from `.idx`. If `.idx` is missing or invalid in this state, return INTERNAL_ERROR for the request and log a critical error.
+- PT compliance with plan: one sentence per leaf; internal nodes keep counts (subtree sentence count, total words, total chars) for logarithmic rank and select.
 
 4.2 Piece Tree Node Types
-- Internal node: fields { left*, right*, subtree_sentence_count, subtree_word_count, subtree_char_count, height/balance }. No byte ranges here.
-- Leaf node list (in‑order): each leaf stores a linked list of sentence nodes or directly stores one sentence node if normalized to one sentence per leaf.
-- Sentence node fields:
-  - `buffer_id`: enum { ORIGINAL, APPEND }
-  - `start_byte`, `end_byte` (half‑open) in the referenced buffer
-  - `word_count`, `char_count`
-  - Optional: stable `sent_id` for internal locking if needed
-- For simplicity and cache friendliness, we normalize to one sentence per leaf; the leaf list thus equals sentence order. Internal nodes maintain aggregates.
+- Self‑balancing AVL tree with exactly one sentence per leaf.
+- Internal node fields: `{ left*, right*, subtree_sentence_count (u64), subtree_word_count (u64), subtree_char_count (u64), height (i32), balance (i32) }`.
+- Leaf node fields: `{ sentence_id (u64), buffer_id (ORIGINAL|APPEND), start_byte (u64), end_byte (u64, inclusive), word_count (u64), char_count (u64) }`.
+- In‑order traversal of leaves yields sentences in file order. Rotations maintain balance and recompute aggregates.
 
 4.3 Lock Table (sentence‑exclusive)
-- Key: `(file_id, anchor)` where `anchor` is the PT leaf pointer or stable internal `sent_id` captured at WRITE_BEGIN.
-- Public sentence number is resolved at WRITE_BEGIN using PT at the current `version`; this resolves to the anchor (leaf) locked for the session’s duration.
-- Map: `LockKey → {fd, CorrId, start_ts, timeout}`. Idle timeout is configurable (to avoid deadlocks on abandoned sessions); on timeout, release lock and abort the session (with FILE_LOCKED/CONFLICT on further use).
+- Key: `(file_id, sentence_id)` captured at WRITE_BEGIN.
+- Public sentence number is resolved at WRITE_BEGIN using PT at the current version; the identified `sentence_id` is locked for the session duration.
+- Map: `(file_id, sentence_id) → {fd, CorrId, start_ts_unix, timeout_ms}`. Idle timeout is enforced; on timeout, abort the session and release the lock.
 
-4.4 Write Sessions Map
-- Key: `(fd, CorrId)` → `{file_id, anchor, expected_version, session_buffer, new_sentences_delta, applied_ops_count}`
+4.4 Sentence ID Map
+- Maintain `sentence_id → leaf_node*` mapping per file for O(1) access to the target leaf even if the PT changes shape.
+- On commit that replaces one sentence with `k` sentences, remove the old `sentence_id` from the map and allocate new `sentence_id` values for the `k` leaves using `.metadata.next_sentence_id`. Update both PT and the map. On UNDO, restore the original `sentence_id` when reverting to the original sentence.
+
+4.5 Write Sessions Map
+- Key: `(fd, CorrId)` → `{file_id, anchor (sentence_id), expected_version, session_buffer, new_sentences_delta, applied_ops_count}`
 - `session_buffer` stores the working copy of the targeted sentence text in RAM. It is replaced linearly on APPLY.
-- `new_sentences_delta` tracks how many new sentences were introduced by editing (k≥0) and the starting index of insertion relative to the public index at BEGIN (for UNDO bookkeeping).
+- `new_sentences_delta` tracks how many new sentences were introduced by editing and the starting index of insertion relative to the public index at BEGIN.
 
 ## 5) Tokenization & Sentence Indexing
 
-- Sentence delimiter rules per HLD: `.`, `!`, `?` terminate sentences; every such mark is a delimiter, even inside tokens like `e.g.`.
-- Tokenization produces sentence boundaries (byte ranges) per buffer.
-- Word = ASCII without spaces; used for word‑index edits and word counts.
-- Sentence numbers are public 1‑based indices (client‑visible). Internally the anchor pins to the PT leaf.
-- Index recomputation occurs on COMMIT; public sentence numbers may change after commit (as per HLD). The client re‑queries if needed.
+Sentence delimiter rules per HLD: `.`, `!`, and `?` terminate sentences. Every such mark is a delimiter even when it appears inside strings like `e.g.`. Tokenization computes sentence boundaries as byte ranges with `start_byte` and `end_byte` inclusive within the referenced buffer. Word is defined as a sequence of ASCII characters with no spaces. Public sentence numbers are 1‑based. Internally, the anchor is the stable `sentence_id`. Index recomputation occurs on COMMIT.
 
 ## 6) Control Plane (NS⇄SS)
 
 Persistent SS‑Control connection to NS with the following handlers:
 
-- OP_SS_REGISTER: on boot, connect and register. Provide SS‑Client and SS‑Control addresses/ports, optional auth_id, and current catalog summary (files from `files.map` plus metadata from `.metadata`). Receive/confirm `server_id`.
-- OP_SS_HEARTBEAT: send every 5s: `{server_id, free_bytes, files_count, busy}`. NS will mark down after 3 misses.
+- OP_SS_REGISTER: on boot, connect and register. Provide SS‑Client and SS‑Control addresses and ports, an `auth_id` string (empty string if not provisioned), and current catalog summary from `.metadata` and `files.map`. Receive and confirm `server_id`.
+- OP_SS_HEARTBEAT: send every 5 seconds with `{server_id, free_bytes, files_count, busy}`. NS marks down after 3 misses. Persist these values to `server.meta` on send.
 - OP_SS_CREATE: create a new per‑file directory named `<file_id>`; initialize:
-  - `original.txt` empty; `append.txt` empty; `.metadata` with owner, timestamps, size 0, counts 0, version 1; `.idx` empty; `.journal` empty/rotated.
+  - `original.txt` empty; `append.txt` empty; `.metadata` with fields `{ file_id, filename, owner, size_bytes=0, word_count=0, char_count=0, created_unix=now, updated_unix=now, last_access_unix=now, version=1, next_sentence_id=1 }`; `.idx` empty; `.journal` empty; `checkpoints/` created.
   - Update `files.map` atomically.
-  - Ack success.
-- OP_SS_DELETE: remove the `<file_id>/` directory atomically (ensure no active sessions/locks; otherwise fail with FILE_LOCKED or CONFLICT). Update `files.map`. Ack.
-- OP_SS_LIST_FILES: return summaries derived from `.metadata` across all `<file_id>/` directories (may be cached in memory).
-- OP_SS_FETCH_FILE: stream entire `original+append` materialized text (equivalent to a READ) in chunks, then done.
-- OP_SS_FILE_METADATA_REQUEST/RESP: respond with the current `FileSummary` from `.metadata` quickly.
-- OP_SS_FILE_UPDATE_NOTIFY (SS→NS): after every write/undo/checkpoint‑revert, send updated summary.
+  - Respond with success.
+- OP_SS_DELETE: remove the `<file_id>/` directory atomically when there are no active sessions or locks. If present, respond FILE_LOCKED or CONFLICT. Update `files.map`. Respond with success.
+- OP_SS_LIST_FILES: return summaries derived from `.metadata` across all `<file_id>/` directories. Use an in‑memory cache and refresh on any change notification or control request that mutates files.
+- OP_SS_FETCH_FILE: stream the materialized file by traversing PT leaves and reading inclusive ranges from `original.txt` and `append.txt`, chunked up to 65,536 bytes, then a terminal Done frame with `version`.
+- OP_SS_FILE_METADATA_REQUEST/RESP: respond with the current `FileSummary` from `.metadata`.
+- OP_SS_FILE_UPDATE_NOTIFY (SS→NS): after every write, undo, or checkpoint revert, send updated summary.
 - OP_SS_SYNC_REQUEST (NS→Replica SS): handled as replication orchestration; see §8.
 
 ## 7) Data Plane (Client⇄SS)
 
-Ephemeral TCP connection per operation. JWT validation required for all.
+Ephemeral TCP connection per operation. JWT validation required for all data plane requests.
 
 7.1 READ (OP_CLIENT_READ)
-- Validate JWT (iss, signature, exp, aud=SS:<server_id>, op=READ, file_id matches).
-- Locate PT in cache or rebuild from `.idx` or scan `original+append` if `.idx` absent. Materialize stream by iterating PT leaves in order and reading bytes from the referenced buffer ranges, chunking ≤64KiB per frame. Send ReadChunk*, then ReadDone{status=OK, version} and close.
+- Validate JWT (issuer, signature, expiration, audience equals `SS:<server_id>`, operation is READ, `file_id` matches).
+- Build or load PT: if PT not in cache and `append.txt` is empty, perform O(N) scan of `original.txt` only. If `append.txt` is not empty, reconstruct PT strictly from `.idx`. If `append.txt` is not empty and `.idx` is missing or invalid, return INTERNAL_ERROR and log a critical error.
+- Materialize stream by in‑order traversal of PT leaves and reading the referenced ranges from `original.txt` or `append.txt`. For each leaf with inclusive `end_byte`, read exactly `end_byte - start_byte + 1` bytes. Send `ReadChunk` frames up to 65,536 bytes, then `ReadDone{status=OK, version}` and close.
 
 7.2 STREAM (OP_CLIENT_STREAM)
-- Validate JWT (op=STREAM).
-- Tokenize on the fly from PT (or raw scan) and emit `ClientStreamWord{word}` every 100ms, preserving file order. On completion, send `ClientStreamDone{status=OK, version}` and close. If the process dies mid‑stream, client sees socket close; this maps to STREAM_INTERRUPTED on client side.
+- Validate JWT (operation is STREAM).
+- Tokenize using PT or on‑the‑fly scanning of the referenced byte ranges. Emit `ClientStreamWord{word}` every 100 milliseconds in file order. On completion, send `ClientStreamDone{status=OK, version}` and close. If the process dies mid‑stream, the client experiences a socket close and reports STREAM_INTERRUPTED.
 
 7.3 WRITE (BEGIN/APPLY/COMMIT)
 - BEGIN (OP_CLIENT_WRITE_BEGIN):
-  1) Validate JWT (op=WRITE) and `file_id`. If `expected_version` non‑zero and differs from current `.metadata.version`, respond CONFLICT.
-  2) Ensure CorrId discipline: this connection’s CorrId becomes the session CorrId; check not already used for another file op on this fd.
-  3) Resolve public `sentence_number` (1‑based) via PT at current version to an anchor leaf; acquire sentence‑exclusive lock `(file_id, anchor)`; on contention, respond FILE_LOCKED.
-  4) Load the sentence bytes from buffer (original or append) into `session_buffer` in RAM.
-  5) Initialize write session state `{file_id, anchor, expected_version, session_buffer, new_sentences_delta=0}`.
-  6) Respond OK.
+  1) Validate JWT (operation is WRITE) and `file_id`. If `expected_version` is non‑zero and differs from current `.metadata.version`, respond CONFLICT.
+  2) Ensure CorrId discipline: this connection’s CorrId becomes the session CorrId; verify not already used for another file op on this fd.
+  3) Resolve public `sentence_number` to `sentence_id` via PT at current version; acquire sentence‑exclusive lock `(file_id, sentence_id)`; on contention, respond FILE_LOCKED.
+  4) Load the sentence bytes into `session_buffer` from `original.txt` or `append.txt` according to the leaf’s buffer and range.
+  5) Initialize write session state `{file_id, anchor=sentence_id, expected_version, session_buffer, new_sentences_delta=0, applied_ops_count=0}`.
+  6) Respond with OK.
 - APPLY (OP_CLIENT_WRITE_APPLY):
   - Receive `<word_index, content>`; update `session_buffer` with an O(N) algorithm:
-    • Split current sentence into words; construct a new buffer by copying words up to `word_index-1`, appending `content`, then remaining words. Do not cross delimiters; treat `.?!` in `content` as delimiters which may split into multiple sentences in the session buffer.
-  - Update `new_sentences_delta` bookkeeping if delimiters create k>0 new sentences.
-  - Ack OK.
+    1) Split `session_buffer` into words on spaces.
+    2) Construct a new buffer by copying words up to `word_index - 1`, appending `content`, then copying remaining words.
+    3) Treat `.`, `!`, and `?` appearing in `content` as sentence delimiters and split the in‑RAM buffer into `k` sentences if present. Do not cross delimiters from prior content.
+  - Update `new_sentences_delta` bookkeeping if `k > 0`.
+  - Respond with OK.
 - COMMIT (OP_CLIENT_WRITE_COMMIT):
-  1) Serialize commit: append the final `session_buffer`(s) to `append.txt` (one or k sentences), recording `(APPEND, start,end)` ranges for each new sentence.
-  2) Update PT in memory: replace the anchor leaf with k new leaves if content produced k sentences (k≥1). Update internal aggregates.
-  3) Persist `.idx` delta or full rewrite for robustness.
-  4) Update `.journal` with the last change record (old sentence content and index; or the set of replaced sentences plus their indices), fsync.
-  5) Update `.metadata`: bump version; recompute counts/timestamps. Atomic write + fsync.
-  6) Release sentence lock; clear write session state for (fd, CorrId).
-  7) Send OP_SS_FILE_UPDATE_NOTIFY to NS with updated summary.
-  8) Respond `{status=OK, new_version}` and close socket.
+  1) Serialize commit: append the final `session_buffer` or `k` split sentences to `append.txt`, recording for each sentence the inclusive `(start_byte, end_byte)` offsets.
+  2) Update PT in memory: replace the leaf for `sentence_id` with `k` new leaves. Assign new `sentence_id` values if `k ≠ 1` using `.metadata.next_sentence_id` and update the `sentence_id → leaf_node*` map.
+  3) Persist `.idx` by writing the complete ordered list of leaves atomically to `.idx.tmp` and renaming to `.idx`.
+  4) Update `.journal` with the last change record containing the prior sentence content and index, and the newly committed replacement set. Fsync `.journal`.
+  5) Update `.metadata`: recompute `size_bytes`, `word_count`, `char_count`, set `updated_unix=now`, increment `version`. Atomic write and fsync.
+  6) Release the sentence lock and clear the write session state for `(fd, CorrId)`.
+  7) Send `OP_SS_FILE_UPDATE_NOTIFY` to NS with the updated summary.
+  8) Respond with `{status=OK, new_version}` and close the socket.
 
 7.4 UNDO (OP_CLIENT_UNDO)
-- Validate JWT (op=UNDO).
-- Load `.journal`; if empty or invalid for target file, respond CONFLICT or NOT_FOUND depending on state.
-- Apply inverse of the last change:
-  - If prior edit replaced 1 sentence with k sentences, revert k→1 by removing k leaves and restoring the prior sentence at the correct index. If 1→1, replace leaf content; if k→1→k patterns arise, handle accordingly based on journal record.
-  - Persist append/idx/metadata updates as needed; writes may append restored sentence to `append.txt` (never rewrite original in place).
-- Bump version, write `.metadata`, update `.journal` (clear/rotate), notify NS, respond `{new_version}` and close.
+- Validate JWT (operation is UNDO).
+- Load `.journal`; if empty or invalid for the target file, respond CONFLICT.
+- Apply inverse of the last change deterministically:
+  - If prior edit replaced one sentence with `k` sentences, revert by removing the `k` leaves and restoring the prior sentence at the original index with its original `sentence_id` when possible.
+  - If prior edit replaced one sentence with one sentence, replace the leaf content in PT. Append the restored sentence bytes to `append.txt` and update ranges accordingly.
+  - Persist `.idx` atomically to reflect the restored leaves.
+- Increment `version`, write `.metadata`, clear `.journal`, notify NS, respond `{new_version}` and close.
 
-7.5 Checkpoints (optional bonus)
-- If implemented: CREATE stores a snapshot file under `checkpoints/<tag>.snap`; VIEW streams it; REVERT overwrites `original.txt` atomically from snapshot (clears `append.txt` and `.idx`), bumps version and notifies NS; LIST enumerates tags. JWT ops are `CHECKPOINT_*` per HLD.
+7.5 CHECKPOINTS (REQUIRED)
+- CREATE (OP_CLIENT_CHECKPOINT_CREATE): validate JWT, materialize PT to `checkpoints/<tag>.tmp`, rename to `checkpoints/<tag>.snap`, update `.metadata.updated_unix`, respond OK.
+- VIEW (OP_CLIENT_CHECKPOINT_VIEW): validate JWT, stream `checkpoints/<tag>.snap` in chunks up to 65,536 bytes, then `ClientCheckpointViewDone{status=OK, version}`.
+- REVERT (OP_CLIENT_CHECKPOINT_REVERT): validate JWT, overwrite `original.txt` from snapshot via `original.tmp` rename; truncate `append.txt`; rebuild PT and `.idx`; clear `.journal`; increment `version`; update `.metadata`; notify NS; respond `{status=OK, new_version}`.
+- LIST (OP_CLIENT_CHECKPOINT_LIST): validate JWT; enumerate `checkpoints/` and respond with tags.
 
 ## 8) Replication (SS⇄SS) — SYNC_PULL
 
-- On OP_SS_SYNC_REQUEST from NS, Replica SS uses the provided SYNC ticket to open an SS‑Client connection to the Primary and send OP_SS_SYNC_PULL{jwt, file_id}.
-- Primary treats SYNC_PULL like a READ and streams full content. Replica writes to a temp tree under `<file_id>/.sync_tmp`, then atomically replaces:
-  - `original.txt` with the streamed content,
-  - clears `append.txt`, rewrites `.idx` to match the new single‑buffer layout,
-  - resets `.journal` (no undo across replication),
-  - recomputes `.metadata` and version (to the version reported by Primary in Done).
-- Respond to NS with OP_SS_SYNC_RESULT{success, new_version}; send OP_SS_FILE_UPDATE_NOTIFY as needed.
-- Any cached PT for this file_id is invalidated/evicted post‑sync.
+- On `OP_SS_SYNC_REQUEST` from NS, Replica SS uses the provided SYNC ticket to open an SS‑Client connection to the Primary and send `OP_SS_SYNC_PULL{jwt, file_id}`.
+- Primary sends exactly one metadata frame first: `SsSyncPullMeta{summary}` with `F_RESP|F_MORE`, then streams `SsSyncPullChunk{data}` frames with `F_RESP|F_MORE`, and finally sends `SsSyncPullDone{status, version}` with `F_RESP`.
+- Replica writes to `<file_id>/original.tmp`, atomically renames to `original.txt`, truncates `append.txt`, rewrites `.idx` to a single‑buffer mapping, resets `.journal`, and writes `.metadata` using fields from `summary` (including `version`). Invalidate any cached PT for this file.
+- Respond to NS with `OP_SS_SYNC_RESULT{success=true, new_version=summary.version}` and send `OP_SS_FILE_UPDATE_NOTIFY`.
 
 ## 9) Journaling/UNDO & Crash Recovery
 
-Journal (`.journal`) acts as a WAL for the last committed change:
-- Record structure (per file): `{ prior_version, new_version, ts, uid (from JWT), public_start_index, replaced_count, inserted_count, old_bytes[], new_bytes[] }`. For 1→k edits: `replaced_count=1`, `inserted_count=k`, `old_bytes` is the original sentence, `new_bytes` concatenation of k sentences delimited by `.?!` markers or length‑prefixed segments.
-- On COMMIT: write journal record then fsync, then persist `.idx` and `.metadata`.
-- On UNDO: apply inverse using journal; write a new journal record for the revert (or clear), fsync, then persist idx/meta.
-- Crash recovery: at boot, scan each file’s `.journal` against `.metadata.version`. If journal shows last change committed but metadata not updated, or vice versa, reconcile by replaying/rolling back to arrive at a consistent state. Prefer idempotent application guided by versions and byte equality checks.
+9.1 Journal format
+- `.journal` is a binary file containing exactly one record describing the last committed change.
+- Record structure: `{ prior_version: u64, new_version: u64, ts_unix: i64, uid: u64, public_start_index: u64, replaced_count: u32, inserted_count: u32, old_bytes_len: u64, old_bytes: byte[old_bytes_len], new_bytes_len: u64, new_bytes: byte[new_bytes_len] }`.
+
+9.2 Commit journaling
+- On COMMIT: write the journal record and fsync `.journal`, then persist `.idx` and `.metadata` atomically.
+
+9.3 Undo flow
+- On UNDO: apply the inverse according to the `.journal` record, write a journal record describing the revert, fsync, then persist `.idx` and `.metadata`.
+
+9.4 Crash recovery
+- At boot, for each `<file_id>/`, compare `.journal` with `.metadata.version`:
+  - If `.journal.new_version == .metadata.version + 1`, reapply the change to reach `.journal.new_version` and persist `.idx` and `.metadata`.
+  - If `.journal.new_version <= .metadata.version`, clear `.journal` as stale.
+- Verify by byte equality checks where applicable to ensure idempotence.
 
 ## 10) Compaction/Rebuild
 
-Goal: fold `append.txt` into `original.txt` periodically to keep append from growing unbounded and to keep PT compact.
+Goal: fold `append.txt` into `original.txt` periodically to keep append bounded and PT compact.
 
-- Trigger: background timer (e.g., every N minutes) or thresholds (append bytes > X% of original or > Y MB). Skip if file has active sentence locks or write sessions.
+- Trigger: background timer with fixed cadence and thresholds (append ratio above configured percentage or append bytes above configured size). Skip if the file has active sentence locks or write sessions.
 - Process:
-  1) Build a compaction snapshot by iterating PT leaves in order and streaming bytes to `original.tmp`.
-  2) Atomically rename `original.tmp` → `original.txt`.
+  1) Build a compaction snapshot by iterating PT leaves in order and streaming bytes to `original.tmp`, reading `(start_byte, end_byte inclusive)` for each leaf.
+  2) Atomically rename `original.tmp` to `original.txt`.
   3) Truncate `append.txt` to empty.
-  4) Recompute `.idx` to a single‑buffer (ORIGINAL) mapping.
-  5) Update `.metadata` (timestamps; version may remain the same; version bump is not required by HLD for compaction).
-  6) Invalidate/evict the file’s PT from LRU to force a rebuild on next access (as requested).
+  4) Recompute `.idx` to a single‑buffer (ORIGINAL) mapping and write atomically.
+  5) Update `.metadata` timestamps and derived counts. Version does not change during compaction.
+  6) Invalidate the file’s PT from LRU to force a rebuild on next access.
 
 ## 11) Metadata & Versioning
 
-- `.metadata` fields (minimum): `{ file_id, filename, owner, size_bytes, word_count, char_count, created_unix, updated_unix, last_access_unix, version }`.
-- Version increments: on WRITE commit and UNDO (and checkpoint revert, if implemented). Compaction does not have to bump version; always notify NS after changes that affect content/user‑visible version.
-- Keep `last_access_unix` for reads/streams.
+`.metadata` fields: `{ file_id: u64, filename: string, owner: string, size_bytes: u64, word_count: u64, char_count: u64, created_unix: i64, updated_unix: i64, last_access_unix: i64, version: u64, next_sentence_id: u64 }`.
+Version increments on WRITE commit, UNDO, and checkpoint REVERT. Compaction does not increment version. Update `last_access_unix` for READ and STREAM.
 
 ## 12) Logging, Metrics & Heartbeats
 
-- Per request log line: `{ts, role=SS, corr_id, opcode_name/num, uid (if any), file_id (if any), server_id, src_ip:port, dst_ip:port, latency_ms, error_code}`.
-- Metrics: bytes in/out, open FDs, queue depths, LRU hits/misses, PT build time, compactions, `.idx` flushes, journal writes, busy counter.
-- Heartbeat payload to NS: `{server_id, free_bytes, files, busy}` (uint64). Free bytes via filesystem stat of root.
+Per request log line: `{ timestamp, role="SS", corr_id, opcode_name, opcode_number, user_id_or_empty, file_id_or_zero, server_id, source_ip, source_port, destination_ip, destination_port, latency_ms, error_code }`.
+Metrics: bytes in/out, open FDs, LRU hits/misses, PT build time, compaction count, `.idx` writes, journal writes, busy counter.
+Heartbeat payload to NS: `{server_id, free_bytes, files_count, busy}`. Free bytes via filesystem stat of root.
 
 ## 13) Configuration & Limits
 
-- Ports: SS‑Client (7200), SS‑Control (7201).
-- Timeouts: socket I/O 30s default; write session idle timeout; replication timeout.
-- Max frame payload: 64 KiB.
-- LRU capacity: configurable (e.g., 128 PTs) with hard eviction only when no locks/sessions.
-- Compaction thresholds: configurable ratio/size.
-- `.idx` format: versioned simple binary or JSON lines. Binary preferred for speed; include magic + version.
+Ports: SS‑Client 7200, SS‑Control 7201.
+Timeouts: socket I/O 30 seconds; write session idle timeout; replication timeout.
+Max frame payload: 65,536 bytes.
+LRU capacity: fixed integer count; eviction only when no locks or write sessions exist for the file.
+Compaction thresholds: both percentage ratio and absolute bytes thresholds required.
+`.idx` format: versioned binary with magic and version header. Each record: `{ sentence_id, buffer_id, start_byte, end_byte_inclusive, word_count, char_count }`.
 
 ## 14) Security & Validation
 
-- JWT validation using NS public key; check `iss`, signature, `exp`, `aud=SS:<server_id>`, `uid`, `op` (READ/WRITE/STREAM/UNDO/CHECKPOINT_*), and `file_id` claim.
-- Reject with UNAUTHORIZED on any failure (do not parse payload further).
-- For WRITE_BEGIN: if `expected_version` != current and non‑zero → CONFLICT.
-- Lock violations: FILE_LOCKED. Out‑of‑range indices or malformed frames: BAD_REQUEST.
-- SS must gracefully handle unknown error codes received (extensibility principle); when emitting, only use known codes. If a new specific code is warranted (e.g., INDEX_OUT_OF_RANGE), coordinate to add it centrally before use.
+JWT validation uses NS public key and checks issuer, signature, expiration, audience equals `SS:<server_id>`, user id, operation (READ, WRITE, STREAM, UNDO, CHECKPOINT_CREATE, CHECKPOINT_VIEW, CHECKPOINT_REVERT, CHECKPOINT_LIST, SYNC), and `file_id` claim. Reject with UNAUTHORIZED on any failure and do not parse the payload further. For WRITE_BEGIN: if `expected_version` is non‑zero and not equal to current version, respond CONFLICT. Lock violations respond FILE_LOCKED. Out‑of‑range indices or malformed frames respond BAD_REQUEST. Handle unknown error codes gracefully and request manual addition before emitting any new code.
 
 ## 15) Protocol & Opcode Mapping (reference)
 
@@ -233,54 +240,62 @@ Goal: fold `append.txt` into `original.txt` periodically to keep append from gro
 - SS⇄SS replication:
   - OP_SS_SYNC_PULL (Replica→Primary; treated as READ by Primary)
 
-## 16) Detailed Flows (step‑wise)
+## 16) Thread Pseudocode (Acceptor, Worker)
 
-16.1 Boot
-1) Load `files.map` into memory. For each `<file_id>/`, read `.metadata` and minimal checks (existence of original/append). Do not build PTs here.
-2) Connect to NS SS‑Control; send OP_SS_REGISTER with initial summaries.
-3) Start heartbeat loop (5s cadence). Start background compaction scheduler.
+16.1 Acceptor thread
+- Initialize:
+  - `listen_fd_client = socket_bind_listen(SS_CLIENT_PORT)`
+  - `listen_fd_control = socket_bind_listen(SS_CONTROL_PORT)`
+  - `set_nonblocking(listen_fd_client)` and `set_nonblocking(listen_fd_control)`
+  - Create worker threads and their epoll instances
+  - `ep = epoll_create()`
+  - `epoll_ctl_add(ep, listen_fd_client, EPOLLIN)`
+  - `epoll_ctl_add(ep, listen_fd_control, EPOLLIN)`
+- Loop:
+  - `events = epoll_wait(ep, -1)`
+  - For each `ev` in `events`:
+    - If `ev.fd` is a listen fd:
+      - `conn_fd, src_addr = accept(ev.fd)`
+      - If `conn_fd < 0`, continue
+      - `set_nonblocking(conn_fd)`
+      - `worker = next_worker_round_robin()`
+      - `assign_fd_to_worker(worker, conn_fd, src_addr)`
 
-16.2 CREATE (via NS)
-1) Receive OP_SS_CREATE{file_id, filename, owner}. If `<file_id>/` exists, respond NAME_EXISTS; otherwise create directory and files as in §2.
-2) Write `.metadata` (version=1, empty counts), update `files.map` atomically. Ack.
-
-16.3 READ (data plane)
-1) Validate JWT (op=READ).+busy++.
-2) Ensure PT exists or reconstruct from `.idx` or scan.
-3) Stream chunks per PT order; update `last_access_unix`; send ReadDone{version}; close (busy--).
-
-16.4 STREAM (data plane)
-1) Validate JWT (op=STREAM).+busy++.
-2) Tokenize by PT or inline; emit word every 100ms; on completion `ClientStreamDone{version}`; close (busy--).
-
-16.5 WRITE (data plane)
-BEGIN:
-1) Validate JWT (op=WRITE). Check expected_version.
-2) Resolve sentence_number→anchor; acquire lock; create session.
-APPLY:
-3) Apply O(N) edit in RAM to `session_buffer`, update sentence split accounting.
-COMMIT:
-4) Append to `append.txt`; update PT, `.idx`, `.journal`, `.metadata` (version++);
-5) Release lock, clear session; notify NS; respond and close.
-
-16.6 UNDO (data plane)
-1) Validate JWT (op=UNDO).+busy++.
-2) Load `.journal`, revert in PT, update files, version++.
-3) Notify NS; respond and close (busy--).
-
-16.7 DELETE (via NS)
-1) If locks/sessions present, respond FILE_LOCKED/CONFLICT.
-2) Remove `<file_id>/` atomically; update `files.map`; ack.
-
-16.8 FETCH (via NS)
-1) Treat as READ but on the control plane: stream chunks to NS and Done.
-
-16.9 Replication SYNC_PULL
-1) Replica: open to Primary SS‑Client with SYNC ticket; send OP_SS_SYNC_PULL.
-2) Primary: stream content as chunks + Done{version}.
-3) Replica: write to temp, replace `original.txt`, clear append, reset idx/journal, update metadata to version, invalidate PT; reply SYNC_RESULT to NS.
+16.2 Worker thread
+- Initialize:
+  - `ep = epoll_create()`
+  - For each fd assigned by acceptor: `epoll_ctl_add(ep, fd, EPOLLIN)`
+- Loop:
+  - `events = epoll_wait(ep, timeout_ms)`
+  - For each `ev` in `events`:
+    - If `ev.events & EPOLLIN`:
+      - `frame = read_frame(ev.fd)`
+      - If `frame == EOF`: `close_fd(ev.fd)`; continue
+      - If header invalid: write error response (BAD_REQUEST) and `close_fd(ev.fd)`; continue
+      - Decode protobuf payload
+      - Switch on opcode:
+        - `OP_CLIENT_READ`: validate JWT; build/load PT per §7.1; stream chunks by traversing PT; send `ReadDone`; close fd
+        - `OP_CLIENT_STREAM`: validate JWT; iterate words in PT order at 100 ms cadence; send `ClientStreamDone`; close fd
+        - `OP_CLIENT_WRITE_BEGIN`: validate JWT and expected_version; map sentence_number→sentence_id; acquire lock; init session; respond OK
+        - `OP_CLIENT_WRITE_APPLY`: locate session by `(fd, CorrId)`; apply O(N) word edit in RAM; update split bookkeeping; respond OK
+        - `OP_CLIENT_WRITE_COMMIT`: append bytes to `append.txt`; update PT and sentence id map; write `.idx`; write `.journal`; write `.metadata` with version increment; release lock; notify NS; respond with new_version; close fd
+        - `OP_CLIENT_UNDO`: validate JWT; read `.journal`; revert last change; update `.idx` and `.metadata`; notify NS; respond with new_version; close fd
+        - `OP_CLIENT_CHECKPOINT_CREATE`: validate JWT; materialize PT to `checkpoints/<tag>.snap` atomically; update `.metadata.updated_unix`; respond OK; close fd
+        - `OP_CLIENT_CHECKPOINT_VIEW`: validate JWT; stream `checkpoints/<tag>.snap`; send `ClientCheckpointViewDone`; close fd
+        - `OP_CLIENT_CHECKPOINT_REVERT`: validate JWT; overwrite `original.txt` from snapshot; truncate `append.txt`; rebuild PT and `.idx`; clear `.journal`; increment version; notify NS; respond; close fd
+        - `OP_CLIENT_CHECKPOINT_LIST`: validate JWT; enumerate `checkpoints/`; respond with tags; close fd
+        - Control opcodes on control sockets handled similarly:
+          - `OP_SS_REGISTER`: send registration and handle response
+          - `OP_SS_HEARTBEAT`: send heartbeat and update `server.meta`
+          - `OP_SS_CREATE`: create per‑file directory and files
+          - `OP_SS_DELETE`: delete per‑file directory if no locks/sessions
+          - `OP_SS_LIST_FILES`: respond with summaries
+          - `OP_SS_FETCH_FILE`: stream materialized content by PT order
+          - `OP_SS_FILE_METADATA_REQUEST`: respond with summary
+          - `OP_SS_SYNC_REQUEST`: initiate SYNC_PULL as Replica to Primary
+        - `OP_SS_SYNC_PULL` (as Primary): validate SYNC ticket; send `SsSyncPullMeta{summary}` first, then chunks, then `SsSyncPullDone{status, version}`; close fd
+      - When writing frames, use non‑blocking send in a tight loop; if `EAGAIN`, retry next iteration without EPOLLOUT
 
 ---
 
-This design is implementation‑ready and compliant with HLD and your plan. Any new error code needs will be raised for manual addition before use.
-
+This design is implementation‑ready and compliant with HLD and your plan. Any need for new error codes will be raised for manual addition before use.

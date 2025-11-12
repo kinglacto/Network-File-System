@@ -32,7 +32,7 @@ All application messages are framed as:
 | PayloadLen            |    4 | uint32 length in bytes                          |
 | CRC32C                |    4 | Castagnoli on **payload** only                  |
 
-> **Header size is 34 bytes** exactly (changed from earlier draft).
+> **Header size is 34 bytes** exactly.
 
 **Flags (bitmask)**
 
@@ -154,7 +154,6 @@ Opcode space is partitioned:
   * `op` ∈ { `READ` | `WRITE` | `STREAM` | `UNDO` | `CHECKPOINT_*` | `SYNC` }
   * `file_id` (primary identifier)
   * `permissions` (R/W) as applicable
-  * Optional: `version`, `nonce`
 * SS must validate signature & expiry; for **SS→SS** sync, the **Replica SS** uses the `SYNC` ticket to contact the **Primary SS** over its SS-Client listener.
 
 ---
@@ -173,7 +172,7 @@ Opcode space is partitioned:
 
 * Owner always has R/W.
 * `ADDACCESS -R` adds read; `-W` adds write (and read). `REMACCESS` removes all.
-* NS enforces ACLs for control plane; SS authorizes data plane via JWT claims (`uid`, `op`) + optional ACL hash.
+* NS enforces ACLs for control plane; SS authorizes data plane via JWT claims (`uid`, `op`).
 
 ---
 
@@ -345,7 +344,6 @@ message SsRegisterReq {
   string ss_control_addr = 4;         // host/IP for NS control
   uint32 ss_control_port = 5;
   repeated FileSummary files = 6;     // initial catalog
-  string auth_id = 7;                 // optional basic id for SS
 }
 message SsRegisterResp { Status status = 1; uint64 assigned_server_id = 2; }
 
@@ -451,7 +449,11 @@ message ClientCheckpointListResp { Status status = 1; repeated string tags = 2; 
 // Replica SS uses the sync ticket to pull from Primary SS.
 // The Primary SS treats this exactly like a READ by another "client SS".
 message SsSyncPullReq { string jwt = 1; uint64 file_id = 2; }
+// First response frame (F_RESP|F_MORE) carries metadata for the file
+message SsSyncPullMeta { FileSummary summary = 1; }
+// Zero or more chunk frames (F_RESP|F_MORE) carry file bytes
 message SsSyncPullChunk { bytes data = 1; }
+// Final response frame (F_RESP) terminates the stream
 message SsSyncPullDone { Status status = 1; uint64 version = 2; }
 ```
 
@@ -594,9 +596,9 @@ Same as READ but opcode `OP_CLIENT_STREAM`; SS sends `ClientStreamWord` every **
 2. NS issues `SYNC` ticket (equivalent to READ ticket) with `aud=Primary SS`.
 3. NS sends `OP_SS_SYNC_REQUEST{file_id, primary_server_id, sync_ticket}` to **Replica SS**.
 4. Replica opens **new TCP** to **Primary SS-Client**, sends `OP_SS_SYNC_PULL{jwt, file_id}`.
-5. Primary streams entire file (`SsSyncPullChunk*` + `SsSyncPullDone`).
-6. Replica overwrites its local file contents atomically, updates metadata/version, and replies to NS with `OP_SS_SYNC_RESULT{success, new_version}`.
-7. NS updates placement state; future reads may use Replica if Primary unavailable (policy choice).
+5. Primary responds with one metadata frame `SsSyncPullMeta{summary}` (F_RESP|F_MORE), then zero or more `SsSyncPullChunk{data}` frames (F_RESP|F_MORE), then terminal `SsSyncPullDone{status, version}` (F_RESP).
+6. Replica writes a fresh `original.txt` from chunks, clears `append.txt`, rewrites `.idx`, resets `.journal`, and writes `.metadata` using `summary` fields (including `version`).
+7. Replica replies to NS with `OP_SS_SYNC_RESULT{success, new_version}`; NS updates placement state.
 
 ---
 
