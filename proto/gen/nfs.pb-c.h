@@ -64,8 +64,6 @@ typedef struct Nfs__SsFileUpdateNotify Nfs__SsFileUpdateNotify;
 typedef struct Nfs__SsFileUpdateNotifyResp Nfs__SsFileUpdateNotifyResp;
 typedef struct Nfs__SsFileMetadataRequest Nfs__SsFileMetadataRequest;
 typedef struct Nfs__SsFileMetadataResp Nfs__SsFileMetadataResp;
-typedef struct Nfs__SsSyncRequest Nfs__SsSyncRequest;
-typedef struct Nfs__SsSyncResult Nfs__SsSyncResult;
 typedef struct Nfs__ClientReadReq Nfs__ClientReadReq;
 typedef struct Nfs__ReadChunk Nfs__ReadChunk;
 typedef struct Nfs__ReadDone Nfs__ReadDone;
@@ -89,10 +87,6 @@ typedef struct Nfs__ClientCheckpointRevertReq Nfs__ClientCheckpointRevertReq;
 typedef struct Nfs__ClientCheckpointRevertResp Nfs__ClientCheckpointRevertResp;
 typedef struct Nfs__ClientCheckpointListReq Nfs__ClientCheckpointListReq;
 typedef struct Nfs__ClientCheckpointListResp Nfs__ClientCheckpointListResp;
-typedef struct Nfs__SsSyncPullReq Nfs__SsSyncPullReq;
-typedef struct Nfs__SsSyncPullMeta Nfs__SsSyncPullMeta;
-typedef struct Nfs__SsSyncPullChunk Nfs__SsSyncPullChunk;
-typedef struct Nfs__SsSyncPullDone Nfs__SsSyncPullDone;
 
 
 /* --- enums --- */
@@ -135,7 +129,7 @@ struct  Nfs__Ticket
 {
   ProtobufCMessage base;
   /*
-   * always provided, even for replica tickets
+   * always provided
    */
   char *server_addr;
   /*
@@ -695,32 +689,6 @@ struct  Nfs__SsFileMetadataResp
     , NULL, NULL }
 
 
-struct  Nfs__SsSyncRequest
-{
-  ProtobufCMessage base;
-  uint64_t file_id;
-  uint64_t primary_server_id;
-  Nfs__Ticket *sync_ticket;
-};
-#define NFS__SS_SYNC_REQUEST__INIT \
- { PROTOBUF_C_MESSAGE_INIT (&nfs__ss_sync_request__descriptor) \
-    , 0, 0, NULL }
-
-
-struct  Nfs__SsSyncResult
-{
-  ProtobufCMessage base;
-  uint64_t file_id;
-  protobuf_c_boolean success;
-  char *note;
-  uint64_t new_version;
-  Nfs__Status *status;
-};
-#define NFS__SS_SYNC_RESULT__INIT \
- { PROTOBUF_C_MESSAGE_INIT (&nfs__ss_sync_result__descriptor) \
-    , 0, 0, (char *)protobuf_c_empty_string, 0, NULL }
-
-
 /*
  * Client <-> SS -------------------------------------------------------------
  */
@@ -966,50 +934,6 @@ struct  Nfs__ClientCheckpointListResp
 #define NFS__CLIENT_CHECKPOINT_LIST_RESP__INIT \
  { PROTOBUF_C_MESSAGE_INIT (&nfs__client_checkpoint_list_resp__descriptor) \
     , NULL, 0,NULL }
-
-
-/*
- * SS <-> SS -----------------------------------------------------------------
- */
-struct  Nfs__SsSyncPullReq
-{
-  ProtobufCMessage base;
-  Nfs__Ticket *ticket;
-};
-#define NFS__SS_SYNC_PULL_REQ__INIT \
- { PROTOBUF_C_MESSAGE_INIT (&nfs__ss_sync_pull_req__descriptor) \
-    , NULL }
-
-
-struct  Nfs__SsSyncPullMeta
-{
-  ProtobufCMessage base;
-  Nfs__FileSummary *summary;
-};
-#define NFS__SS_SYNC_PULL_META__INIT \
- { PROTOBUF_C_MESSAGE_INIT (&nfs__ss_sync_pull_meta__descriptor) \
-    , NULL }
-
-
-struct  Nfs__SsSyncPullChunk
-{
-  ProtobufCMessage base;
-  ProtobufCBinaryData data;
-};
-#define NFS__SS_SYNC_PULL_CHUNK__INIT \
- { PROTOBUF_C_MESSAGE_INIT (&nfs__ss_sync_pull_chunk__descriptor) \
-    , {0,NULL} }
-
-
-struct  Nfs__SsSyncPullDone
-{
-  ProtobufCMessage base;
-  Nfs__Status *status;
-  uint64_t version;
-};
-#define NFS__SS_SYNC_PULL_DONE__INIT \
- { PROTOBUF_C_MESSAGE_INIT (&nfs__ss_sync_pull_done__descriptor) \
-    , NULL, 0 }
 
 
 /* Nfs__Empty methods */
@@ -1943,44 +1867,6 @@ Nfs__SsFileMetadataResp *
 void   nfs__ss_file_metadata_resp__free_unpacked
                      (Nfs__SsFileMetadataResp *message,
                       ProtobufCAllocator *allocator);
-/* Nfs__SsSyncRequest methods */
-void   nfs__ss_sync_request__init
-                     (Nfs__SsSyncRequest         *message);
-size_t nfs__ss_sync_request__get_packed_size
-                     (const Nfs__SsSyncRequest   *message);
-size_t nfs__ss_sync_request__pack
-                     (const Nfs__SsSyncRequest   *message,
-                      uint8_t             *out);
-size_t nfs__ss_sync_request__pack_to_buffer
-                     (const Nfs__SsSyncRequest   *message,
-                      ProtobufCBuffer     *buffer);
-Nfs__SsSyncRequest *
-       nfs__ss_sync_request__unpack
-                     (ProtobufCAllocator  *allocator,
-                      size_t               len,
-                      const uint8_t       *data);
-void   nfs__ss_sync_request__free_unpacked
-                     (Nfs__SsSyncRequest *message,
-                      ProtobufCAllocator *allocator);
-/* Nfs__SsSyncResult methods */
-void   nfs__ss_sync_result__init
-                     (Nfs__SsSyncResult         *message);
-size_t nfs__ss_sync_result__get_packed_size
-                     (const Nfs__SsSyncResult   *message);
-size_t nfs__ss_sync_result__pack
-                     (const Nfs__SsSyncResult   *message,
-                      uint8_t             *out);
-size_t nfs__ss_sync_result__pack_to_buffer
-                     (const Nfs__SsSyncResult   *message,
-                      ProtobufCBuffer     *buffer);
-Nfs__SsSyncResult *
-       nfs__ss_sync_result__unpack
-                     (ProtobufCAllocator  *allocator,
-                      size_t               len,
-                      const uint8_t       *data);
-void   nfs__ss_sync_result__free_unpacked
-                     (Nfs__SsSyncResult *message,
-                      ProtobufCAllocator *allocator);
 /* Nfs__ClientReadReq methods */
 void   nfs__client_read_req__init
                      (Nfs__ClientReadReq         *message);
@@ -2418,82 +2304,6 @@ Nfs__ClientCheckpointListResp *
 void   nfs__client_checkpoint_list_resp__free_unpacked
                      (Nfs__ClientCheckpointListResp *message,
                       ProtobufCAllocator *allocator);
-/* Nfs__SsSyncPullReq methods */
-void   nfs__ss_sync_pull_req__init
-                     (Nfs__SsSyncPullReq         *message);
-size_t nfs__ss_sync_pull_req__get_packed_size
-                     (const Nfs__SsSyncPullReq   *message);
-size_t nfs__ss_sync_pull_req__pack
-                     (const Nfs__SsSyncPullReq   *message,
-                      uint8_t             *out);
-size_t nfs__ss_sync_pull_req__pack_to_buffer
-                     (const Nfs__SsSyncPullReq   *message,
-                      ProtobufCBuffer     *buffer);
-Nfs__SsSyncPullReq *
-       nfs__ss_sync_pull_req__unpack
-                     (ProtobufCAllocator  *allocator,
-                      size_t               len,
-                      const uint8_t       *data);
-void   nfs__ss_sync_pull_req__free_unpacked
-                     (Nfs__SsSyncPullReq *message,
-                      ProtobufCAllocator *allocator);
-/* Nfs__SsSyncPullMeta methods */
-void   nfs__ss_sync_pull_meta__init
-                     (Nfs__SsSyncPullMeta         *message);
-size_t nfs__ss_sync_pull_meta__get_packed_size
-                     (const Nfs__SsSyncPullMeta   *message);
-size_t nfs__ss_sync_pull_meta__pack
-                     (const Nfs__SsSyncPullMeta   *message,
-                      uint8_t             *out);
-size_t nfs__ss_sync_pull_meta__pack_to_buffer
-                     (const Nfs__SsSyncPullMeta   *message,
-                      ProtobufCBuffer     *buffer);
-Nfs__SsSyncPullMeta *
-       nfs__ss_sync_pull_meta__unpack
-                     (ProtobufCAllocator  *allocator,
-                      size_t               len,
-                      const uint8_t       *data);
-void   nfs__ss_sync_pull_meta__free_unpacked
-                     (Nfs__SsSyncPullMeta *message,
-                      ProtobufCAllocator *allocator);
-/* Nfs__SsSyncPullChunk methods */
-void   nfs__ss_sync_pull_chunk__init
-                     (Nfs__SsSyncPullChunk         *message);
-size_t nfs__ss_sync_pull_chunk__get_packed_size
-                     (const Nfs__SsSyncPullChunk   *message);
-size_t nfs__ss_sync_pull_chunk__pack
-                     (const Nfs__SsSyncPullChunk   *message,
-                      uint8_t             *out);
-size_t nfs__ss_sync_pull_chunk__pack_to_buffer
-                     (const Nfs__SsSyncPullChunk   *message,
-                      ProtobufCBuffer     *buffer);
-Nfs__SsSyncPullChunk *
-       nfs__ss_sync_pull_chunk__unpack
-                     (ProtobufCAllocator  *allocator,
-                      size_t               len,
-                      const uint8_t       *data);
-void   nfs__ss_sync_pull_chunk__free_unpacked
-                     (Nfs__SsSyncPullChunk *message,
-                      ProtobufCAllocator *allocator);
-/* Nfs__SsSyncPullDone methods */
-void   nfs__ss_sync_pull_done__init
-                     (Nfs__SsSyncPullDone         *message);
-size_t nfs__ss_sync_pull_done__get_packed_size
-                     (const Nfs__SsSyncPullDone   *message);
-size_t nfs__ss_sync_pull_done__pack
-                     (const Nfs__SsSyncPullDone   *message,
-                      uint8_t             *out);
-size_t nfs__ss_sync_pull_done__pack_to_buffer
-                     (const Nfs__SsSyncPullDone   *message,
-                      ProtobufCBuffer     *buffer);
-Nfs__SsSyncPullDone *
-       nfs__ss_sync_pull_done__unpack
-                     (ProtobufCAllocator  *allocator,
-                      size_t               len,
-                      const uint8_t       *data);
-void   nfs__ss_sync_pull_done__free_unpacked
-                     (Nfs__SsSyncPullDone *message,
-                      ProtobufCAllocator *allocator);
 /* --- per-message closures --- */
 
 typedef void (*Nfs__Empty_Closure)
@@ -2643,12 +2453,6 @@ typedef void (*Nfs__SsFileMetadataRequest_Closure)
 typedef void (*Nfs__SsFileMetadataResp_Closure)
                  (const Nfs__SsFileMetadataResp *message,
                   void *closure_data);
-typedef void (*Nfs__SsSyncRequest_Closure)
-                 (const Nfs__SsSyncRequest *message,
-                  void *closure_data);
-typedef void (*Nfs__SsSyncResult_Closure)
-                 (const Nfs__SsSyncResult *message,
-                  void *closure_data);
 typedef void (*Nfs__ClientReadReq_Closure)
                  (const Nfs__ClientReadReq *message,
                   void *closure_data);
@@ -2718,18 +2522,6 @@ typedef void (*Nfs__ClientCheckpointListReq_Closure)
 typedef void (*Nfs__ClientCheckpointListResp_Closure)
                  (const Nfs__ClientCheckpointListResp *message,
                   void *closure_data);
-typedef void (*Nfs__SsSyncPullReq_Closure)
-                 (const Nfs__SsSyncPullReq *message,
-                  void *closure_data);
-typedef void (*Nfs__SsSyncPullMeta_Closure)
-                 (const Nfs__SsSyncPullMeta *message,
-                  void *closure_data);
-typedef void (*Nfs__SsSyncPullChunk_Closure)
-                 (const Nfs__SsSyncPullChunk *message,
-                  void *closure_data);
-typedef void (*Nfs__SsSyncPullDone_Closure)
-                 (const Nfs__SsSyncPullDone *message,
-                  void *closure_data);
 
 /* --- services --- */
 
@@ -2786,8 +2578,6 @@ extern const ProtobufCMessageDescriptor nfs__ss_file_update_notify__descriptor;
 extern const ProtobufCMessageDescriptor nfs__ss_file_update_notify_resp__descriptor;
 extern const ProtobufCMessageDescriptor nfs__ss_file_metadata_request__descriptor;
 extern const ProtobufCMessageDescriptor nfs__ss_file_metadata_resp__descriptor;
-extern const ProtobufCMessageDescriptor nfs__ss_sync_request__descriptor;
-extern const ProtobufCMessageDescriptor nfs__ss_sync_result__descriptor;
 extern const ProtobufCMessageDescriptor nfs__client_read_req__descriptor;
 extern const ProtobufCMessageDescriptor nfs__read_chunk__descriptor;
 extern const ProtobufCMessageDescriptor nfs__read_done__descriptor;
@@ -2811,10 +2601,6 @@ extern const ProtobufCMessageDescriptor nfs__client_checkpoint_revert_req__descr
 extern const ProtobufCMessageDescriptor nfs__client_checkpoint_revert_resp__descriptor;
 extern const ProtobufCMessageDescriptor nfs__client_checkpoint_list_req__descriptor;
 extern const ProtobufCMessageDescriptor nfs__client_checkpoint_list_resp__descriptor;
-extern const ProtobufCMessageDescriptor nfs__ss_sync_pull_req__descriptor;
-extern const ProtobufCMessageDescriptor nfs__ss_sync_pull_meta__descriptor;
-extern const ProtobufCMessageDescriptor nfs__ss_sync_pull_chunk__descriptor;
-extern const ProtobufCMessageDescriptor nfs__ss_sync_pull_done__descriptor;
 
 PROTOBUF_C__END_DECLS
 

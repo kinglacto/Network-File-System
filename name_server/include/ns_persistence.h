@@ -28,7 +28,6 @@ typedef struct {
             char filename[NS_MAX_FILENAME + 1];
             uint64_t owner_user_id;
             char owner_username[NS_MAX_USERNAME + 1];
-            uint64_t primary_server_id;
         } add_file;
         struct {
             uint64_t file_id;

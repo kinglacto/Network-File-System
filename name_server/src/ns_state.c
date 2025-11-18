@@ -60,12 +60,10 @@ void ns_state_init(NsState *state) {
     state->next_user_id = 1;
     state->next_file_id = 1;
     state->next_ticket_id = 1;
-    state->next_server_id = 1;
     ns_ht_init(&state->users_by_name, NS_HASH_KEY_STRING);
     ns_ht_init(&state->users_by_id, NS_HASH_KEY_U64);
     ns_ht_init(&state->files_by_name, NS_HASH_KEY_STRING);
     ns_ht_init(&state->files_by_id, NS_HASH_KEY_U64);
-    ns_ht_init(&state->servers_by_id, NS_HASH_KEY_U64);
 }
 
 static void ns_free_users(NsUserList *list) {
@@ -82,7 +80,6 @@ static void ns_free_files(NsFileList *list) {
         NsFile *file = &list->items[i];
         free(file->filename);
         free(file->owner_username);
-        free(file->replica_server_ids);
         ns_free_file_summary(&file->summary);
     }
     free(list->items);
@@ -96,16 +93,6 @@ static void ns_free_acls(NsAccessList *list) {
     list->len = list->cap = 0;
 }
 
-static void ns_free_servers(NsServerList *list) {
-    for (size_t i = 0; i < list->len; ++i) {
-        free(list->items[i].ss_client_addr);
-        free(list->items[i].ss_control_addr);
-    }
-    free(list->items);
-    list->items = NULL;
-    list->len = list->cap = 0;
-}
-
 void ns_state_free(NsState *state) {
     if (!state) {
         return;
@@ -113,12 +100,10 @@ void ns_state_free(NsState *state) {
     ns_free_users(&state->users);
     ns_free_files(&state->files);
     ns_free_acls(&state->acls);
-    ns_free_servers(&state->servers);
     ns_ht_destroy(&state->users_by_name);
     ns_ht_destroy(&state->users_by_id);
     ns_ht_destroy(&state->files_by_name);
     ns_ht_destroy(&state->files_by_id);
-    ns_ht_destroy(&state->servers_by_id);
 }
 
 NsUser *ns_state_add_user(NsState *state, uint64_t user_id, const char *username) {
@@ -170,8 +155,7 @@ static void ns_populate_summary(NsFile *file) {
 }
 
 NsFile *ns_state_add_file(NsState *state, uint64_t file_id, const char *filename,
-                          uint64_t owner_user_id, const char *owner_username,
-                          uint64_t primary_server_id) {
+                          uint64_t owner_user_id, const char *owner_username) {
     if (!state || !filename) {
         return NULL;
     }
@@ -192,9 +176,6 @@ NsFile *ns_state_add_file(NsState *state, uint64_t file_id, const char *filename
         state->files.len--;
         return NULL;
     }
-    slot->primary_server_id = primary_server_id;
-    slot->replica_count = 0;
-    slot->replica_server_ids = NULL;
     ns_populate_summary(slot);
     if (!ns_ht_put_str(&state->files_by_name, slot->filename, slot)) {
         free(slot->filename);
@@ -254,41 +235,6 @@ void ns_state_remove_access(NsState *state, uint64_t file_id, uint64_t user_id) 
     state->acls.len = write_idx;
 }
 
-NsServer *ns_state_add_server(NsState *state, uint64_t server_id, const char *client_addr,
-                              uint32_t client_port, const char *control_addr, uint32_t control_port) {
-    if (!state || !client_addr || !control_addr) {
-        return NULL;
-    }
-    if (ns_ht_get_u64(&state->servers_by_id, server_id)) {
-        return NULL;
-    }
-    NsServer *slot = ns_list_emplace((void **)&state->servers.items, &state->servers.len, &state->servers.cap, sizeof(NsServer));
-    if (!slot) {
-        return NULL;
-    }
-    slot->server_id = server_id;
-    slot->ss_client_port = client_port;
-    slot->ss_control_port = control_port;
-    slot->ss_client_addr = ns_strdup_checked(client_addr);
-    slot->ss_control_addr = ns_strdup_checked(control_addr);
-    if (!slot->ss_client_addr || !slot->ss_control_addr) {
-        free(slot->ss_client_addr);
-        free(slot->ss_control_addr);
-        state->servers.len--;
-        return NULL;
-    }
-    if (!ns_ht_put_u64(&state->servers_by_id, slot->server_id, slot)) {
-        free(slot->ss_client_addr);
-        free(slot->ss_control_addr);
-        state->servers.len--;
-        return NULL;
-    }
-    if (server_id >= state->next_server_id) {
-        state->next_server_id = server_id + 1;
-    }
-    return slot;
-}
-
 NsUser *ns_state_get_user_by_name(const NsState *state, const char *username) {
     return state ? ns_ht_get_str(&state->users_by_name, username) : NULL;
 }
@@ -303,10 +249,6 @@ NsFile *ns_state_get_file_by_name(const NsState *state, const char *filename) {
 
 NsFile *ns_state_get_file_by_id(const NsState *state, uint64_t file_id) {
     return state ? ns_ht_get_u64(&state->files_by_id, file_id) : NULL;
-}
-
-NsServer *ns_state_get_server_by_id(const NsState *state, uint64_t server_id) {
-    return state ? ns_ht_get_u64(&state->servers_by_id, server_id) : NULL;
 }
 
 void ns_state_clear_acls(NsState *state, uint64_t file_id) {
@@ -380,7 +322,6 @@ void ns_state_remove_file(NsState *state, uint64_t file_id) {
     ns_ht_remove_u64(&state->files_by_id, file->file_id);
     free(file->filename);
     free(file->owner_username);
-    free(file->replica_server_ids);
     ns_free_file_summary(&file->summary);
     if (idx != state->files.len - 1) {
         state->files.items[idx] = state->files.items[state->files.len - 1];
@@ -444,19 +385,9 @@ static int ns_state_load_files(NsState *state, const Ns__NsPersistentState *prot
             owner_name = file->summary->owner;
         }
         NsFile *created = ns_state_add_file(state, file->file_id, file->filename,
-                                            file->owner_user_id, owner_name,
-                                            file->primary_server_id);
+                                            file->owner_user_id, owner_name);
         if (!created) {
             return -1;
-        }
-        if (file->n_replica_server_ids > 0 && file->replica_server_ids) {
-            created->replica_server_ids = calloc(file->n_replica_server_ids, sizeof(uint64_t));
-            if (!created->replica_server_ids) {
-                return -1;
-            }
-            memcpy(created->replica_server_ids, file->replica_server_ids,
-                   file->n_replica_server_ids * sizeof(uint64_t));
-            created->replica_count = file->n_replica_server_ids;
         }
         if (file->summary) {
             ns_copy_summary(created, file->summary);
@@ -478,21 +409,6 @@ static int ns_state_load_acls(NsState *state, const Ns__NsPersistentState *proto
     return 0;
 }
 
-static int ns_state_load_servers(NsState *state, const Ns__NsPersistentState *proto) {
-    for (size_t i = 0; i < proto->n_servers; ++i) {
-        Ns__PersistentServer *srv = proto->servers[i];
-        if (!srv || !srv->ss_client_addr || !srv->ss_control_addr) {
-            continue;
-        }
-        if (!ns_state_add_server(state, srv->server_id, srv->ss_client_addr,
-                                 srv->ss_client_port, srv->ss_control_addr,
-                                 srv->ss_control_port)) {
-            return -1;
-        }
-    }
-    return 0;
-}
-
 int ns_state_from_proto(NsState *state, const Ns__NsPersistentState *proto, NsLogger *logger) {
     if (!state || !proto) {
         return -1;
@@ -500,7 +416,6 @@ int ns_state_from_proto(NsState *state, const Ns__NsPersistentState *proto, NsLo
     state->next_user_id = proto->next_user_id ? proto->next_user_id : state->next_user_id;
     state->next_file_id = proto->next_file_id ? proto->next_file_id : state->next_file_id;
     state->next_ticket_id = proto->next_ticket_id ? proto->next_ticket_id : state->next_ticket_id;
-    state->next_server_id = proto->next_server_id ? proto->next_server_id : state->next_server_id;
     if (ns_state_load_users(state, proto) != 0) {
         NS_LOG_ERROR(logger, "Failed to restore users from snapshot");
         return -1;
@@ -511,10 +426,6 @@ int ns_state_from_proto(NsState *state, const Ns__NsPersistentState *proto, NsLo
     }
     if (ns_state_load_acls(state, proto) != 0) {
         NS_LOG_ERROR(logger, "Failed to restore ACLs from snapshot");
-        return -1;
-    }
-    if (ns_state_load_servers(state, proto) != 0) {
-        NS_LOG_ERROR(logger, "Failed to restore servers from snapshot");
         return -1;
     }
     return 0;
@@ -557,16 +468,6 @@ static int ns_export_files(const NsState *state, NsStateProtoWrapper *wrapper) {
         file->file_id = src->file_id;
         file->filename = src->filename;
         file->owner_user_id = src->owner_user_id;
-        file->primary_server_id = src->primary_server_id;
-        if (src->replica_count > 0 && src->replica_server_ids) {
-            file->n_replica_server_ids = src->replica_count;
-            file->replica_server_ids = calloc(src->replica_count, sizeof(uint64_t));
-            if (!file->replica_server_ids) {
-                return -1;
-            }
-            memcpy(file->replica_server_ids, src->replica_server_ids,
-                   src->replica_count * sizeof(uint64_t));
-        }
         if (src->summary.filename) {
             file->summary = malloc(sizeof(Nfs__FileSummary));
             if (!file->summary) {
@@ -623,30 +524,6 @@ static int ns_export_acls(const NsState *state, NsStateProtoWrapper *wrapper) {
     return 0;
 }
 
-static int ns_export_servers(const NsState *state, NsStateProtoWrapper *wrapper) {
-    if (state->servers.len == 0) {
-        return 0;
-    }
-    wrapper->srv_storage = calloc(state->servers.len, sizeof(Ns__PersistentServer));
-    wrapper->srv_ptrs = calloc(state->servers.len, sizeof(Ns__PersistentServer *));
-    if (!wrapper->srv_storage || !wrapper->srv_ptrs) {
-        return -1;
-    }
-    for (size_t i = 0; i < state->servers.len; ++i) {
-        Ns__PersistentServer *srv = &wrapper->srv_storage[i];
-        ns__persistent_server__init(srv);
-        srv->server_id = state->servers.items[i].server_id;
-        srv->ss_client_addr = state->servers.items[i].ss_client_addr;
-        srv->ss_client_port = state->servers.items[i].ss_client_port;
-        srv->ss_control_addr = state->servers.items[i].ss_control_addr;
-        srv->ss_control_port = state->servers.items[i].ss_control_port;
-        wrapper->srv_ptrs[i] = srv;
-    }
-    wrapper->proto.n_servers = state->servers.len;
-    wrapper->proto.servers = wrapper->srv_ptrs;
-    return 0;
-}
-
 int ns_state_proto_build(const NsState *state, NsStateProtoWrapper *wrapper, NsLogger *logger) {
     if (!state || !wrapper) {
         return -1;
@@ -656,11 +533,9 @@ int ns_state_proto_build(const NsState *state, NsStateProtoWrapper *wrapper, NsL
     wrapper->proto.next_user_id = state->next_user_id;
     wrapper->proto.next_file_id = state->next_file_id;
     wrapper->proto.next_ticket_id = state->next_ticket_id;
-    wrapper->proto.next_server_id = state->next_server_id;
     if (ns_export_users(state, wrapper) != 0 ||
         ns_export_files(state, wrapper) != 0 ||
-        ns_export_acls(state, wrapper) != 0 ||
-        ns_export_servers(state, wrapper) != 0) {
+        ns_export_acls(state, wrapper) != 0) {
         NS_LOG_ERROR(logger, "Failed to export state");
         ns_state_proto_free(wrapper);
         return -1;
@@ -680,7 +555,6 @@ void ns_state_proto_free(NsStateProtoWrapper *wrapper) {
     if (wrapper->file_storage) {
         for (size_t i = 0; i < wrapper->proto.n_files; ++i) {
             Ns__PersistentFile *file = &wrapper->file_storage[i];
-            free(file->replica_server_ids);
             if (file->summary) {
                 free(file->summary->placements);
                 free(file->summary);
@@ -697,16 +571,10 @@ void ns_state_proto_free(NsStateProtoWrapper *wrapper) {
     wrapper->acl_ptrs = NULL;
     wrapper->acl_storage = NULL;
 
-    free(wrapper->srv_ptrs);
-    free(wrapper->srv_storage);
-    wrapper->srv_ptrs = NULL;
-    wrapper->srv_storage = NULL;
     wrapper->proto.n_users = 0;
     wrapper->proto.n_files = 0;
     wrapper->proto.n_acls = 0;
-    wrapper->proto.n_servers = 0;
     wrapper->proto.users = NULL;
     wrapper->proto.files = NULL;
     wrapper->proto.acls = NULL;
-    wrapper->proto.servers = NULL;
 }

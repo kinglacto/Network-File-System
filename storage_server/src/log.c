@@ -13,6 +13,11 @@
 #define PATH_MAX 4096
 #endif
 
+/* SS_LOG_PERSISTENT: 1 = append logs across restarts; 0 = truncate on startup. */
+#ifndef SS_LOG_PERSISTENT
+#define SS_LOG_PERSISTENT 1
+#endif
+
 static FILE *g_log_file = NULL;
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_log_path[PATH_MAX];
@@ -51,7 +56,8 @@ int ss_log_init(const SsConfig *cfg) {
         errno = ENAMETOOLONG;
         return -1;
     }
-    FILE *fp = fopen(log_path, "w");
+    const char *mode = SS_LOG_PERSISTENT ? "a" : "w";
+    FILE *fp = fopen(log_path, mode);
     if (!fp) {
         return -1;
     }
@@ -70,7 +76,6 @@ void ss_log_shutdown(void) {
     pthread_mutex_lock(&g_log_lock);
     if (g_log_file) {
         fflush(g_log_file);
-        ftruncate(fileno(g_log_file), 0);
         fclose(g_log_file);
         g_log_file = NULL;
     }

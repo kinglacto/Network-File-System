@@ -151,9 +151,9 @@ static int parse_server_meta_json(const char *json, SsServerMeta *meta) {
         return -1;
     }
     SsServerMeta tmp = {0, 0, 0, 0};
-    if (json_extract_u64(json, "server_id", &tmp.server_id) != 0) {
-        return -1;
-    }
+    /* We intentionally ignore any persisted server_id; SS always registers
+       with server_id=0 and accepts a fresh assignment each run. */
+    (void)json_extract_u64(json, "server_id", &tmp.server_id);
     (void)json_extract_u64(json, "free_bytes", &tmp.free_bytes);
     (void)json_extract_u64(json, "files_count", &tmp.files_count);
     (void)json_extract_u64(json, "busy", &tmp.busy);
@@ -179,7 +179,8 @@ static int write_server_meta_file(const char *path, const SsServerMeta *meta) {
             "  \"files_count\": %llu,\n"
             "  \"busy\": %llu\n"
             "}\n",
-            (unsigned long long)meta->server_id, (unsigned long long)meta->free_bytes,
+            (unsigned long long)0,
+            (unsigned long long)meta->free_bytes,
             (unsigned long long)meta->files_count, (unsigned long long)meta->busy);
     if (fflush(f) != 0) {
         fclose(f);

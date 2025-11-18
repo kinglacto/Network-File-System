@@ -2,10 +2,10 @@
 
 ## 1. Scope & Goals
 - Single authoritative process that exposes the Client control plane on `0.0.0.0:7000` and the Storage-Server (SS) control plane on `0.0.0.0:7001`.
-- Maintains durable metadata: user registry, file catalog, ACLs, placements, replication hints, cached statistics, and outstanding tickets.
-- Issues protobuf-based tickets to authorize Client⇄SS and SS⇄SS data flows.
-- Mediates CREATE/DELETE/EXEC and orchestrates replication/metadata refreshes by talking to SS control connections.
-- Provides efficient (`O(1)` average) lookups for usernames and filenames, plus cached `VIEW`/`INFO` responses to satisfy the “efficient search” requirement.
+- Maintains durable metadata: user registry, file catalog, ACLs, placements, statistics, and outstanding tickets.
+- Issues protobuf-based tickets to authorize Client⇄SS data flows.
+- Mediates CREATE/DELETE/EXEC and handles metadata refreshes by talking to SS control connections.
+- Provides efficient (`O(1)` average) lookups for usernames and filenames to satisfy the “efficient search” requirement.
 
 ## 2. Process Model & Directories
 - Single UNIX process written in C11, linked against `libnfsproto.a` for request encoding/decoding.
@@ -22,9 +22,9 @@
 1. **Main thread**: parses CLI flags, initializes state, spawns worker threads, blocks on signal handler (`sigwait`).
 2. **Acceptor thread**: owns both listening sockets (`client_listen_fd`, `ss_control_listen_fd`) and dispatches accepted sockets to worker pools.
 3. **Client worker pool** (`N_c` threads, default 4): handles Client-facing FDs via `epoll`, parsing requests, servicing metadata-only ops locally, and enqueuing cross-worker work items when an SS must be contacted.
-4. **SS worker pool** (`N_s` threads, default 2): handles persistent SS control connections, heartbeats, metadata notifications, and executes queued control commands (CREATE/DELETE/LIST/FETCH/METADATA/REPLICA sync).
+4. **SS worker pool** (`N_s` threads, default 2): handles persistent SS control connections, heartbeats, metadata notifications, and executes queued control commands (CREATE/DELETE/LIST/FETCH/METADATA).
 5. **Persistence thread**: consumes mutation events, writes to `ns_journal.log`, and refreshes `ns_state.bin` snapshots every X seconds or when `flush_now` flag is set.
-6. **Maintenance thread**: runs periodic jobs (ticket GC, stale connection cleanup, heartbeat validation, cache eviction).
+6. **Maintenance thread**: runs periodic jobs (ticket GC, stale connection cleanup, heartbeat validation).
 
 ### 3.2 FD ownership & load balancing
 - Two arrays `client_workers[]` and `ss_workers[]`. Each worker keeps `epoll_fd`, `event_fd` (for wakeups), per-FD connection state, and per-worker `InboundQ`.
@@ -69,19 +69,17 @@ message NsPersistentState {
   repeated UserRecord users = 4;
   repeated FileRecord files = 5;
   repeated AccessRecord acls = 6;
-  repeated PlacementRecord placements = 7;
 }
 message UserRecord { uint64 user_id = 1; string username = 2; }
 message FileRecord {
   uint64 file_id = 1;
   string filename = 2;
   uint64 owner_user_id = 3;
-  uint64 primary_server_id = 4;
-  repeated uint64 replica_server_ids = 5;
+  // reserved field 4 (legacy primary server id)
+  // reserved field 5 (unused legacy field)
   nfs.FileSummary summary = 6; // reuse shared proto
 }
 message AccessRecord { uint64 file_id = 1; uint64 user_id = 2; bool can_write = 3; }
-message PlacementRecord { uint64 file_id = 1; uint64 server_id = 2; bool is_primary = 3; }
 ```
 - Snapshot contains the authoritative tables. `ns_state.bin` stores serialized `NsPersistentState`.
 - WAL entries written to `ns_journal.log` encode single mutations as JSON lines `{"ts":..., "op":"add_user", ...}` to allow forward-compatible replay.
@@ -89,61 +87,64 @@ message PlacementRecord { uint64 file_id = 1; uint64 server_id = 2; bool is_prim
 ### 5.2 Recovery procedure
 1. On boot, load `ns_state.bin` if present. Else initialize with empty tables and `next_* = 1`.
 2. Replay `ns_journal.log` in order, applying each mutation (idempotent) onto in-memory tables.
-3. Truncate/rotate `ns_journal.log` once a fresh snapshot is written successfully.
+3. **Storage-Server data is not persisted.** `PersistentServer` entries in the snapshot are ignored; the authoritative
+   view of live storage servers is rebuilt dynamically from `OP_SS_REGISTER` handshakes and subsequent heartbeats.
+4. Truncate/rotate `ns_journal.log` once a fresh snapshot is written successfully.
 
 ## 6. In-memory Data Structures
 - All tables stored in hash maps built with `uthash` for `O(1)` average operations.
   - `struct UserEntry { uint64_t user_id; char username[USERNAME_MAX]; UT_hash_handle by_id; UT_hash_handle by_name; }` (two hash heads for id and username).
-  - `struct FileEntry { uint64_t file_id; char filename[FILENAME_MAX]; uint64_t owner_user_id; uint64_t primary_server_id; uint64_t version; Nfs__FileSummary summary; UT_hash_handle by_id; UT_hash_handle by_name; pthread_rwlock_t lock; }` (per-file lock guards metadata updates and placement tweaks).
+  - `struct FileEntry { uint64_t file_id; char filename[FILENAME_MAX]; uint64_t owner_user_id; uint64_t version; Nfs__FileSummary summary; UT_hash_handle by_id; UT_hash_handle by_name; }`.
   - `struct AccessEntry { uint64_t file_id; uint64_t user_id; bool can_write; UT_hash_handle by_file; UT_hash_handle by_user; }`.
-  - `struct PlacementEntry { uint64_t file_id; uint64_t server_id; bool is_primary; UT_hash_handle hh; }`.
+  - Runtime-only `NsFileLocation` hash map: `file_locations_by_id[file_id] -> server_id`. This lives outside the persistent catalog and is rebuilt whenever an SS registers (`OP_SS_LIST_FILES`) and whenever CREATE/DELETE succeed.
   - `struct TicketRecord { uuid_t corr_id; uint64_t file_id; uint64_t user_id; enum TicketType type; time_t expires_at; uint64_t version_hint; UT_hash_handle hh; }` (helps detect replay or double-issue).
-  - `struct SearchCacheEntry { char key[VIEW_CACHE_KEY_MAX]; Nfs__ViewResp cached_resp; time_t last_refresh; UT_hash_handle hh; }` for `VIEW`/`INFO` caching (LRU by `last_refresh`).
-- Global reader-writer locks:
-  - `users_lock`, `files_lock`, `acls_lock`, `placements_lock` (pthread RW locks) provide coarse protection.
-  - Each `FileEntry` also carries `pthread_mutex_t summary_mu` to serialize version/summary updates.
-- `struct ServerEntry { uint64_t server_id; char ss_client_addr[64]; uint32_t ss_client_port; char ss_control_addr[64]; uint32_t ss_control_port; uint64_t free_bytes; uint64_t busy; time_t last_heartbeat; enum SsHealth health; UT_hash_handle hh; }` stored in `servers_by_id` and also in `servers_by_fd` map for quick lookup.
+- Synchronization model:
+  - `pthread_rwlock_t state_lock` protects the persistent catalog (users/files/ACLs).
+  - `pthread_mutex_t servers_mu` protects the runtime `NsServerConnInfo` list/hash, heartbeat metadata, and the `NsFileLocation` table.
+  - `struct NsServerConnInfo { uint64_t server_id; char ss_client_addr[64]; uint32_t ss_client_port; char ss_control_addr[64]; uint32_t ss_control_port; uint64_t free_bytes; uint64_t busy; time_t last_heartbeat; bool healthy; ... }` entries are never persisted; they are recreated solely from live SS registrations and heartbeats.
 
 ## 7. Request Pipelines
 | Opcode | Flow |
 | --- | --- |
 | `OP_REGISTER` | Client worker validates username uniqueness (`users_lock` shared). On success allocate new `user_id`, update in-memory table, append `add_user` journal entry, reply with `user_id`. |
 | `OP_LOGIN` | Validate username exists; bind connection to `user_id`, stamp `login_expiry`, reply with expiry. |
-| `OP_VIEW` | Determine scope via flags. Build file list from catalog: `VIEW_ALL` uses all filenames, otherwise filter by ACL table + ownership. Use LRU cache keyed by `(user_id, flags)`; if miss, assemble response and store copy. |
+| `OP_VIEW` | Determine scope via flags. Build file list from catalog: `VIEW_ALL` uses all filenames, otherwise filter by ACL table + ownership. Responses are assembled on demand from the catalog tables. |
 | `OP_INFO` | Lookup `FileEntry` by filename; gather `summary` + ACL lists (`readers`, `writers`) from `AccessEntry`; respond. |
 | `OP_LIST_USERS` | Iterate `UserEntry` hash into response; consider pagination (not required now). |
 | `OP_ADD_ACCESS`/`OP_REM_ACCESS` | Validate requester owns file. Update `AccessEntry` table (insert or toggle `can_write`). Journal the change. |
 | `OP_CREATE` | Choose target SS via placement policy (see §8). Allocate `file_id`, insert `FileEntry` with blank summary, mark owner. Build `SsCreateReq` payload, enqueue work for SS worker owning that server’s FD. Upon success, persist `FileEntry`, respond with `file_id`. On failure, roll back metadata and surface error code. |
 | `OP_DELETE` | Similar to CREATE: confirm owner, pick hosting SS, send `OP_SS_DELETE`, update placements & ACLs on success. |
-| `OP_READ/WRITE/STREAM/UNDO/CHECKPOINT tickets` | Validate ACLs (owner or explicit), check file health, select server (primary or best replica) via placement data. Build `Ticket` with `expires_unix=now+60`, `version` from `FileEntry`, `operation` string. Cache ticket in `TicketRecord` for auditing. |
+| `OP_READ/WRITE/STREAM/UNDO/CHECKPOINT tickets` | Validate ACLs (owner or explicit), check file health, select the primary server via placement data. Build `Ticket` with `expires_unix=now+60`, `version` from `FileEntry`, `operation` string. Cache ticket in `TicketRecord` for auditing. |
 | `OP_EXECUTE` | Lookup `file_id`, pick healthy SS, send `OP_SS_FETCH_FILE` via SS worker, stream into temp file under `/tmp/ns_exec_<corrid>`. Run `sh -c` on contents with resource limits (CPU time, memory). Capture stdout/stderr, reply to client, delete temp file. |
 | Admin responses (`OP_DISCONNECT`, `F_STOP`) | Mark connection closing and drop after inflight requests finish. |
 
-## 8. Storage-Server Selection & Replication
+## 8. Storage-Server Selection
 ### 8.1 Placement policy
 - Maintain `servers_by_id` with live metrics from heartbeats.
 - On `CREATE`, pick the healthiest server using weighted score: `score = free_bytes_weight * free_bytes + busy_weight * (max_busy - busy)`; optionally ensure even distribution.
-- If replication bonus features enabled, allocate additional replica placements and emit `OP_SS_SYNC_REQUEST` to them post-creation.
 
 ### 8.2 Heartbeat handling
 - SS worker decodes `SsHeartbeat`; updates `ServerEntry.free_bytes`, `busy`, `last_heartbeat`. Missing heartbeats escalate `health` to `SS_UNAVAILABLE` and cause new ticket issuance to skip that server. If server recovers, `health` flips to `SS_HEALTHY` once `OP_SS_REGISTER`/heartbeat arrives.
 
 ### 8.3 SS registration handshake
-1. SS connects; SS worker assigns temporary `server_id=0` until `OP_SS_REGISTER` arrives.
-2. Parse `SsRegisterReq`. If `server_id==0`, assign new id (`next_server_id`) and reply with `assigned_server_id`.
-3. Reconcile provided `FileSummary` list with NS catalog: add new unknown files (if allowed) or trigger metadata fetch to confirm.
-4. Persist server record and placements; mark FD owner.
+1. SS connects; SS worker keeps the FD in `CONNECTING` state until `OP_SS_REGISTER` arrives.
+2. Parse `SsRegisterReq`. The SS **must** set `server_id = 0`. The NS ignores any non-zero value.
+3. NS assigns a fresh `server_id = next_server_id` for **every** successful registration. `next_server_id` is a
+   runtime-only counter that starts at `1` every time the Name Server boots and is not persisted. The assigned id is
+   returned via `SsRegisterResp.assigned_server_id`, and the `{server_id, ss_client_addr, ss_client_port,
+   ss_control_addr, ss_control_port}` tuple is recorded only in RAM (`NsServerConnInfo`). Storage servers must expose a
+   unique client endpoint; if an SS reports a wildcard address (e.g. `0.0.0.0`/`::`), the NS substitutes the peer IP
+   from the control socket so that tickets always reference a routable address. Losing the NS clears these mappings, so
+   every SS must re-register on restart to obtain a new id.
+4. Immediately after registration, NS issues `OP_SS_LIST_FILES` to the new server to obtain its full `FileSummary` list
+   and reconcile it with the file catalog (adding unknown files if allowed). Each reported `file_id` is bound to the
+   freshly assigned `server_id` in the runtime `file_locations` hash. CREATE and DELETE operations update this hash on
+   success; if no placement is recorded for a file, subsequent tickets return `ERR_SS_UNAVAILABLE` until some SS
+   advertises ownership again.
 
 ### 8.4 Metadata updates
-- After each SS `OP_SS_FILE_UPDATE_NOTIFY`, locate `FileEntry`, update `summary`/`version`, touch `last_access`, and invalidate view/info cache entries referencing the file.
+- After each SS `OP_SS_FILE_UPDATE_NOTIFY`, locate `FileEntry`, update `summary`/`version`, and touch `last_access`.
 - On-demand metadata fetch via `OP_SS_FILE_METADATA_REQUEST` when NS detects stale or missing info (e.g., after server restart).
-
-### 8.5 Replication orchestration
-- Replication controller decides when to sync (policy stub initially). When triggered:
-  1. Generate `Ticket` with `operation="SYNC"`, `server_addr` of primary, `user_id=0`.
-  2. Send `OP_SS_SYNC_REQUEST{file_id, primary_server_id, ticket}` to replica via owning SS worker.
-  3. Track outstanding sync job in `struct SyncJob { file_id, primary_server_id, replica_server_id, corr_id, deadline }` list.
-  4. Upon `OP_SS_SYNC_RESULT`, update placements, version, status; log success/failure.
 
 ## 9. Ticket Issuance & Validation
 - `struct TicketContext` stores minted tickets hashed by CorrId for 60 seconds for audit and potential revocation.
@@ -153,15 +154,18 @@ message PlacementRecord { uint64 file_id = 1; uint64 server_id = 2; bool is_prim
   - `user_id`: bound to client connection.
   - `server_id`: target SS id.
   - `version`: from `FileEntry.version` (0 if unknown).
-  - `operation`: literal (READ/WRITE/STREAM/UNDO/CHECKPOINT*/SYNC).
+  - `operation`: literal (READ/WRITE/STREAM/UNDO/CHECKPOINT*).
   - `expires_unix`: `now + 60`. Maintenance thread prunes expired entries.
 - Tickets do not require storing the serialized bytes; we send the payload immediately and optionally keep a copy for logging.
 
-## 10. Cache & Search Strategy
+## 10. Search Strategy
 - Filename and username lookups rely on hash maps (O(1)).
-- `VIEW` caching: maintain up to `VIEW_CACHE_SIZE` entries (~1024). Key = `(user_id, flags, catalog_version)` where `catalog_version` increments whenever catalog changes. LRU implemented via doubly linked list; eviction performed by maintenance thread.
-- `INFO` caching: per-file short-lived cache keyed by `(file_id, acl_version)`. Invalidate on ACL mutations or metadata updates.
-- `catalog_version` increments whenever file is created/deleted or metadata update arrives; `acl_version[file_id]` increments on access updates.
+- `VIEW` and `INFO` responses are assembled directly from the catalog/ACL tables each time they are requested. No additional caching layer is maintained; the cost is bounded by hash lookups plus linear scans over the requester’s ACL set.
+
+## 11. Logging & Diagnostics
+- The logger mirrors to stdout and to `logs/ns.log`. `NS_LOG_PERSISTENT` (compile-time macro) controls whether the log file is truncated on startup; at runtime the `NS_LOG_PERSISTENT` env var (`0`/`1`) overrides it.
+- Setting `VERBOSE_DEBUGGING=1` before launching the NS enables payload dumps for every transmitted frame and prints enriched ticket logs (`operation`, `file_id`, `server_id`, `addr:port`, `version`). This is invaluable when validating Client⇄SS routing. With the flag unset the NS sticks to concise INFO/WARN lines.
+- `catalog_version` continues to track structural changes (create/delete) for journaling and ticket invalidation, but not for caching.
 
 ## 11. Logging & Metrics
 - Every request/response logged as JSON line: `{ts, side:"NS", opcode, corr_id, user, file_id, server_id, status_code, latency_ms}`.
@@ -197,6 +201,6 @@ message PlacementRecord { uint64 file_id = 1; uint64 server_id = 2; bool is_prim
   5. Join threads and remove PID file.
 
 ## 15. Future Extensibility Hooks
-- Replication policies (dynamic, CLI configurable) and checkpointing (if Bonus is pursued) share the same metadata scaffolding.
+- Additional durability features (e.g., richer checkpoint policies or sharding) can reuse the existing metadata scaffolding without altering client-visible protocols.
 - Admin CLI (UNIX socket) can reuse worker queues to inject commands (e.g., trigger resync, dump catalog, adjust logging level) without new networking primitives.
 - Observability: integration with eBPF or Prometheus exporters can read metrics snapshot without blocking worker threads.

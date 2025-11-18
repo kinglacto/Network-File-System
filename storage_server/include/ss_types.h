@@ -74,6 +74,8 @@ typedef struct {
     uint64_t next_sentence_id;
     uint64_t append_size;
     uint8_t loaded;
+    uint64_t active_readers;
+    uint8_t deleting;
     SsFileMetadata metadata;
     pthread_rwlock_t guard;   // shared/exclusive file_guard
     pthread_mutex_t state_lock;  // protects sentence list & load transitions

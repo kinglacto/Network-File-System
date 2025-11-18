@@ -142,51 +142,6 @@ void   ns__persistent_access__free_unpacked
   assert(message->base.descriptor == &ns__persistent_access__descriptor);
   protobuf_c_message_free_unpacked ((ProtobufCMessage*)message, allocator);
 }
-void   ns__persistent_server__init
-                     (Ns__PersistentServer         *message)
-{
-  static const Ns__PersistentServer init_value = NS__PERSISTENT_SERVER__INIT;
-  *message = init_value;
-}
-size_t ns__persistent_server__get_packed_size
-                     (const Ns__PersistentServer *message)
-{
-  assert(message->base.descriptor == &ns__persistent_server__descriptor);
-  return protobuf_c_message_get_packed_size ((const ProtobufCMessage*)(message));
-}
-size_t ns__persistent_server__pack
-                     (const Ns__PersistentServer *message,
-                      uint8_t       *out)
-{
-  assert(message->base.descriptor == &ns__persistent_server__descriptor);
-  return protobuf_c_message_pack ((const ProtobufCMessage*)message, out);
-}
-size_t ns__persistent_server__pack_to_buffer
-                     (const Ns__PersistentServer *message,
-                      ProtobufCBuffer *buffer)
-{
-  assert(message->base.descriptor == &ns__persistent_server__descriptor);
-  return protobuf_c_message_pack_to_buffer ((const ProtobufCMessage*)message, buffer);
-}
-Ns__PersistentServer *
-       ns__persistent_server__unpack
-                     (ProtobufCAllocator  *allocator,
-                      size_t               len,
-                      const uint8_t       *data)
-{
-  return (Ns__PersistentServer *)
-     protobuf_c_message_unpack (&ns__persistent_server__descriptor,
-                                allocator, len, data);
-}
-void   ns__persistent_server__free_unpacked
-                     (Ns__PersistentServer *message,
-                      ProtobufCAllocator *allocator)
-{
-  if(!message)
-    return;
-  assert(message->base.descriptor == &ns__persistent_server__descriptor);
-  protobuf_c_message_free_unpacked ((ProtobufCMessage*)message, allocator);
-}
 void   ns__ns_persistent_state__init
                      (Ns__NsPersistentState         *message)
 {
@@ -283,7 +238,7 @@ const ProtobufCMessageDescriptor ns__persistent_user__descriptor =
   (ProtobufCMessageInit) ns__persistent_user__init,
   NULL,NULL,NULL    /* reserved[123] */
 };
-static const ProtobufCFieldDescriptor ns__persistent_file__field_descriptors[6] =
+static const ProtobufCFieldDescriptor ns__persistent_file__field_descriptors[4] =
 {
   {
     "file_id",
@@ -322,30 +277,6 @@ static const ProtobufCFieldDescriptor ns__persistent_file__field_descriptors[6] 
     0,NULL,NULL    /* reserved1,reserved2, etc */
   },
   {
-    "primary_server_id",
-    4,
-    PROTOBUF_C_LABEL_NONE,
-    PROTOBUF_C_TYPE_UINT64,
-    0,   /* quantifier_offset */
-    offsetof(Ns__PersistentFile, primary_server_id),
-    NULL,
-    NULL,
-    0,             /* flags */
-    0,NULL,NULL    /* reserved1,reserved2, etc */
-  },
-  {
-    "replica_server_ids",
-    5,
-    PROTOBUF_C_LABEL_REPEATED,
-    PROTOBUF_C_TYPE_UINT64,
-    offsetof(Ns__PersistentFile, n_replica_server_ids),
-    offsetof(Ns__PersistentFile, replica_server_ids),
-    NULL,
-    NULL,
-    0 | PROTOBUF_C_FIELD_FLAG_PACKED,             /* flags */
-    0,NULL,NULL    /* reserved1,reserved2, etc */
-  },
-  {
     "summary",
     6,
     PROTOBUF_C_LABEL_NONE,
@@ -362,14 +293,13 @@ static const unsigned ns__persistent_file__field_indices_by_name[] = {
   0,   /* field[0] = file_id */
   1,   /* field[1] = filename */
   2,   /* field[2] = owner_user_id */
-  3,   /* field[3] = primary_server_id */
-  4,   /* field[4] = replica_server_ids */
-  5,   /* field[5] = summary */
+  3,   /* field[3] = summary */
 };
-static const ProtobufCIntRange ns__persistent_file__number_ranges[1 + 1] =
+static const ProtobufCIntRange ns__persistent_file__number_ranges[2 + 1] =
 {
   { 1, 0 },
-  { 0, 6 }
+  { 6, 3 },
+  { 0, 4 }
 };
 const ProtobufCMessageDescriptor ns__persistent_file__descriptor =
 {
@@ -379,10 +309,10 @@ const ProtobufCMessageDescriptor ns__persistent_file__descriptor =
   "Ns__PersistentFile",
   "ns",
   sizeof(Ns__PersistentFile),
-  6,
+  4,
   ns__persistent_file__field_descriptors,
   ns__persistent_file__field_indices_by_name,
-  1,  ns__persistent_file__number_ranges,
+  2,  ns__persistent_file__number_ranges,
   (ProtobufCMessageInit) ns__persistent_file__init,
   NULL,NULL,NULL    /* reserved[123] */
 };
@@ -450,97 +380,7 @@ const ProtobufCMessageDescriptor ns__persistent_access__descriptor =
   (ProtobufCMessageInit) ns__persistent_access__init,
   NULL,NULL,NULL    /* reserved[123] */
 };
-static const ProtobufCFieldDescriptor ns__persistent_server__field_descriptors[5] =
-{
-  {
-    "server_id",
-    1,
-    PROTOBUF_C_LABEL_NONE,
-    PROTOBUF_C_TYPE_UINT64,
-    0,   /* quantifier_offset */
-    offsetof(Ns__PersistentServer, server_id),
-    NULL,
-    NULL,
-    0,             /* flags */
-    0,NULL,NULL    /* reserved1,reserved2, etc */
-  },
-  {
-    "ss_client_addr",
-    2,
-    PROTOBUF_C_LABEL_NONE,
-    PROTOBUF_C_TYPE_STRING,
-    0,   /* quantifier_offset */
-    offsetof(Ns__PersistentServer, ss_client_addr),
-    NULL,
-    &protobuf_c_empty_string,
-    0,             /* flags */
-    0,NULL,NULL    /* reserved1,reserved2, etc */
-  },
-  {
-    "ss_client_port",
-    3,
-    PROTOBUF_C_LABEL_NONE,
-    PROTOBUF_C_TYPE_UINT32,
-    0,   /* quantifier_offset */
-    offsetof(Ns__PersistentServer, ss_client_port),
-    NULL,
-    NULL,
-    0,             /* flags */
-    0,NULL,NULL    /* reserved1,reserved2, etc */
-  },
-  {
-    "ss_control_addr",
-    4,
-    PROTOBUF_C_LABEL_NONE,
-    PROTOBUF_C_TYPE_STRING,
-    0,   /* quantifier_offset */
-    offsetof(Ns__PersistentServer, ss_control_addr),
-    NULL,
-    &protobuf_c_empty_string,
-    0,             /* flags */
-    0,NULL,NULL    /* reserved1,reserved2, etc */
-  },
-  {
-    "ss_control_port",
-    5,
-    PROTOBUF_C_LABEL_NONE,
-    PROTOBUF_C_TYPE_UINT32,
-    0,   /* quantifier_offset */
-    offsetof(Ns__PersistentServer, ss_control_port),
-    NULL,
-    NULL,
-    0,             /* flags */
-    0,NULL,NULL    /* reserved1,reserved2, etc */
-  },
-};
-static const unsigned ns__persistent_server__field_indices_by_name[] = {
-  0,   /* field[0] = server_id */
-  1,   /* field[1] = ss_client_addr */
-  2,   /* field[2] = ss_client_port */
-  3,   /* field[3] = ss_control_addr */
-  4,   /* field[4] = ss_control_port */
-};
-static const ProtobufCIntRange ns__persistent_server__number_ranges[1 + 1] =
-{
-  { 1, 0 },
-  { 0, 5 }
-};
-const ProtobufCMessageDescriptor ns__persistent_server__descriptor =
-{
-  PROTOBUF_C__MESSAGE_DESCRIPTOR_MAGIC,
-  "ns.PersistentServer",
-  "PersistentServer",
-  "Ns__PersistentServer",
-  "ns",
-  sizeof(Ns__PersistentServer),
-  5,
-  ns__persistent_server__field_descriptors,
-  ns__persistent_server__field_indices_by_name,
-  1,  ns__persistent_server__number_ranges,
-  (ProtobufCMessageInit) ns__persistent_server__init,
-  NULL,NULL,NULL    /* reserved[123] */
-};
-static const ProtobufCFieldDescriptor ns__ns_persistent_state__field_descriptors[8] =
+static const ProtobufCFieldDescriptor ns__ns_persistent_state__field_descriptors[6] =
 {
   {
     "next_user_id",
@@ -573,18 +413,6 @@ static const ProtobufCFieldDescriptor ns__ns_persistent_state__field_descriptors
     PROTOBUF_C_TYPE_UINT64,
     0,   /* quantifier_offset */
     offsetof(Ns__NsPersistentState, next_ticket_id),
-    NULL,
-    NULL,
-    0,             /* flags */
-    0,NULL,NULL    /* reserved1,reserved2, etc */
-  },
-  {
-    "next_server_id",
-    4,
-    PROTOBUF_C_LABEL_NONE,
-    PROTOBUF_C_TYPE_UINT64,
-    0,   /* quantifier_offset */
-    offsetof(Ns__NsPersistentState, next_server_id),
     NULL,
     NULL,
     0,             /* flags */
@@ -626,33 +454,20 @@ static const ProtobufCFieldDescriptor ns__ns_persistent_state__field_descriptors
     0,             /* flags */
     0,NULL,NULL    /* reserved1,reserved2, etc */
   },
-  {
-    "servers",
-    8,
-    PROTOBUF_C_LABEL_REPEATED,
-    PROTOBUF_C_TYPE_MESSAGE,
-    offsetof(Ns__NsPersistentState, n_servers),
-    offsetof(Ns__NsPersistentState, servers),
-    &ns__persistent_server__descriptor,
-    NULL,
-    0,             /* flags */
-    0,NULL,NULL    /* reserved1,reserved2, etc */
-  },
 };
 static const unsigned ns__ns_persistent_state__field_indices_by_name[] = {
-  6,   /* field[6] = acls */
-  5,   /* field[5] = files */
+  5,   /* field[5] = acls */
+  4,   /* field[4] = files */
   1,   /* field[1] = next_file_id */
-  3,   /* field[3] = next_server_id */
   2,   /* field[2] = next_ticket_id */
   0,   /* field[0] = next_user_id */
-  7,   /* field[7] = servers */
-  4,   /* field[4] = users */
+  3,   /* field[3] = users */
 };
-static const ProtobufCIntRange ns__ns_persistent_state__number_ranges[1 + 1] =
+static const ProtobufCIntRange ns__ns_persistent_state__number_ranges[2 + 1] =
 {
   { 1, 0 },
-  { 0, 8 }
+  { 5, 3 },
+  { 0, 6 }
 };
 const ProtobufCMessageDescriptor ns__ns_persistent_state__descriptor =
 {
@@ -662,10 +477,10 @@ const ProtobufCMessageDescriptor ns__ns_persistent_state__descriptor =
   "Ns__NsPersistentState",
   "ns",
   sizeof(Ns__NsPersistentState),
-  8,
+  6,
   ns__ns_persistent_state__field_descriptors,
   ns__ns_persistent_state__field_indices_by_name,
-  1,  ns__ns_persistent_state__number_ranges,
+  2,  ns__ns_persistent_state__number_ranges,
   (ProtobufCMessageInit) ns__ns_persistent_state__init,
   NULL,NULL,NULL    /* reserved[123] */
 };

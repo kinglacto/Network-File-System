@@ -3,6 +3,10 @@
 
 #include "ns_common.h"
 
+#ifndef NS_LOG_PERSISTENT
+#define NS_LOG_PERSISTENT 0
+#endif
+
 typedef struct NsLogger {
     FILE *fp;
     pthread_mutex_t mu;

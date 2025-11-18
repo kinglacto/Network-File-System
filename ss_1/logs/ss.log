@@ -1,0 +1,38 @@
+2025-11-18T16:38:53.238Z [DEBUG] Connected to NS 127.0.0.1:7001, starting handshake
+2025-11-18T16:38:53.238Z [INFO] TX fd=6 opcode=0x0101(OP_SS_REGISTER) flags=0x0001 len=24 corr=499fc460-ccc0-4507-a39b-9b3a19fc8fbe
+2025-11-18T16:38:53.238Z [DEBUG] Handshake: waiting for register response (blocking)
+2025-11-18T16:38:53.238Z [INFO] RX fd=6 opcode=0x0101(OP_SS_REGISTER) flags=0x0002 len=4 corr=499fc460-ccc0-4507-a39b-9b3a19fc8fbe
+2025-11-18T16:38:53.238Z [DEBUG] Handshake: received opcode=0x0101 flags=0x0002
+2025-11-18T16:38:53.238Z [INFO] Handshake: register response code=0 assigned_server_id=1
+2025-11-18T16:38:53.238Z [INFO] Handshake with NS succeeded, server_id=1
+2025-11-18T16:38:53.240Z [INFO] TX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0001 len=6 corr=529aac5f-20e6-45c2-8114-0a2629f13717
+2025-11-18T16:38:53.240Z [INFO] RX fd=6 opcode=0x0112(OP_SS_LIST_FILES) flags=0x0001 len=2 corr=1da11c69-0000-0000-0100-000000000000
+2025-11-18T16:38:53.240Z [DEBUG] Control channel received opcode=0x0112 flags=0x0001
+2025-11-18T16:38:53.240Z [INFO] TX fd=6 opcode=0x0112(OP_SS_LIST_FILES) flags=0x0002 len=6 corr=1da11c69-0000-0000-0100-000000000000
+2025-11-18T16:38:53.281Z [INFO] RX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0002 len=2 corr=529aac5f-20e6-45c2-8114-0a2629f13717
+2025-11-18T16:38:53.282Z [DEBUG] Control channel received opcode=0x0102 flags=0x0002
+2025-11-18T16:38:58.389Z [INFO] TX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0001 len=6 corr=0d66b53d-b3ec-4231-8c11-0fb319c7fa39
+2025-11-18T16:38:58.431Z [INFO] RX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0002 len=2 corr=0d66b53d-b3ec-4231-8c11-0fb319c7fa39
+2025-11-18T16:38:58.431Z [DEBUG] Control channel received opcode=0x0102 flags=0x0002
+2025-11-18T16:39:03.578Z [INFO] TX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0001 len=6 corr=0c68550a-4705-4516-8409-09f5730d94eb
+2025-11-18T16:39:03.619Z [INFO] RX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0002 len=2 corr=0c68550a-4705-4516-8409-09f5730d94eb
+2025-11-18T16:39:03.619Z [DEBUG] Control channel received opcode=0x0102 flags=0x0002
+2025-11-18T16:39:08.758Z [INFO] TX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0001 len=6 corr=bf767bf4-e036-49d6-976f-70bf864ccbb9
+2025-11-18T16:39:08.799Z [INFO] RX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0002 len=2 corr=bf767bf4-e036-49d6-976f-70bf864ccbb9
+2025-11-18T16:39:08.799Z [DEBUG] Control channel received opcode=0x0102 flags=0x0002
+2025-11-18T16:39:13.941Z [INFO] TX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0001 len=6 corr=6b980a9a-2376-451d-b44d-9d6345dd74b8
+2025-11-18T16:39:13.982Z [INFO] RX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0002 len=2 corr=6b980a9a-2376-451d-b44d-9d6345dd74b8
+2025-11-18T16:39:13.982Z [DEBUG] Control channel received opcode=0x0102 flags=0x0002
+2025-11-18T16:39:19.125Z [INFO] TX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0001 len=6 corr=2aae72e6-41be-43ff-86fa-de05bda66665
+2025-11-18T16:39:19.166Z [INFO] RX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0002 len=2 corr=2aae72e6-41be-43ff-86fa-de05bda66665
+2025-11-18T16:39:19.166Z [DEBUG] Control channel received opcode=0x0102 flags=0x0002
+2025-11-18T16:39:24.309Z [INFO] TX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0001 len=6 corr=3d00de58-0da6-4169-b4ce-c59ddc8e494e
+2025-11-18T16:39:24.351Z [INFO] RX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0002 len=2 corr=3d00de58-0da6-4169-b4ce-c59ddc8e494e
+2025-11-18T16:39:24.351Z [DEBUG] Control channel received opcode=0x0102 flags=0x0002
+2025-11-18T16:39:29.494Z [INFO] TX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0001 len=6 corr=ebd8376c-de33-4ce4-bcc4-942a6186a12f
+2025-11-18T16:39:29.535Z [INFO] RX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0002 len=2 corr=ebd8376c-de33-4ce4-bcc4-942a6186a12f
+2025-11-18T16:39:29.536Z [DEBUG] Control channel received opcode=0x0102 flags=0x0002
+2025-11-18T16:39:34.677Z [INFO] TX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0001 len=6 corr=ed1f4c6e-5b6e-4114-944b-0ad1a8c4724a
+2025-11-18T16:39:34.718Z [INFO] RX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0002 len=2 corr=ed1f4c6e-5b6e-4114-944b-0ad1a8c4724a
+2025-11-18T16:39:34.718Z [DEBUG] Control channel received opcode=0x0102 flags=0x0002
+2025-11-18T16:39:39.861Z [INFO] TX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0001 len=6 corr=33874624-c7b8-4747-95b4-af4d07aab2e8

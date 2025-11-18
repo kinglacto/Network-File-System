@@ -67,10 +67,8 @@ int ss_context_set_server_id(SsContext *ctx, uint64_t server_id) {
     }
     pthread_mutex_lock(&ctx->meta_lock);
     ctx->server_id = server_id;
-    ctx->meta.server_id = server_id;
-    int rc = ss_layout_save_server_meta(&ctx->config, &ctx->meta);
     pthread_mutex_unlock(&ctx->meta_lock);
-    return rc;
+    return 0;
 }
 
 uint64_t ss_context_get_server_id(SsContext *ctx) {

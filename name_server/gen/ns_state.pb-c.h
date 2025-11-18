@@ -19,7 +19,6 @@ PROTOBUF_C__BEGIN_DECLS
 typedef struct Ns__PersistentUser Ns__PersistentUser;
 typedef struct Ns__PersistentFile Ns__PersistentFile;
 typedef struct Ns__PersistentAccess Ns__PersistentAccess;
-typedef struct Ns__PersistentServer Ns__PersistentServer;
 typedef struct Ns__NsPersistentState Ns__NsPersistentState;
 
 
@@ -45,14 +44,11 @@ struct  Ns__PersistentFile
   uint64_t file_id;
   char *filename;
   uint64_t owner_user_id;
-  uint64_t primary_server_id;
-  size_t n_replica_server_ids;
-  uint64_t *replica_server_ids;
   Nfs__FileSummary *summary;
 };
 #define NS__PERSISTENT_FILE__INIT \
  { PROTOBUF_C_MESSAGE_INIT (&ns__persistent_file__descriptor) \
-    , 0, (char *)protobuf_c_empty_string, 0, 0, 0,NULL, NULL }
+    , 0, (char *)protobuf_c_empty_string, 0, NULL }
 
 
 struct  Ns__PersistentAccess
@@ -67,39 +63,22 @@ struct  Ns__PersistentAccess
     , 0, 0, 0 }
 
 
-struct  Ns__PersistentServer
-{
-  ProtobufCMessage base;
-  uint64_t server_id;
-  char *ss_client_addr;
-  uint32_t ss_client_port;
-  char *ss_control_addr;
-  uint32_t ss_control_port;
-};
-#define NS__PERSISTENT_SERVER__INIT \
- { PROTOBUF_C_MESSAGE_INIT (&ns__persistent_server__descriptor) \
-    , 0, (char *)protobuf_c_empty_string, 0, (char *)protobuf_c_empty_string, 0 }
-
-
 struct  Ns__NsPersistentState
 {
   ProtobufCMessage base;
   uint64_t next_user_id;
   uint64_t next_file_id;
   uint64_t next_ticket_id;
-  uint64_t next_server_id;
   size_t n_users;
   Ns__PersistentUser **users;
   size_t n_files;
   Ns__PersistentFile **files;
   size_t n_acls;
   Ns__PersistentAccess **acls;
-  size_t n_servers;
-  Ns__PersistentServer **servers;
 };
 #define NS__NS_PERSISTENT_STATE__INIT \
  { PROTOBUF_C_MESSAGE_INIT (&ns__ns_persistent_state__descriptor) \
-    , 0, 0, 0, 0, 0,NULL, 0,NULL, 0,NULL, 0,NULL }
+    , 0, 0, 0, 0,NULL, 0,NULL, 0,NULL }
 
 
 /* Ns__PersistentUser methods */
@@ -159,25 +138,6 @@ Ns__PersistentAccess *
 void   ns__persistent_access__free_unpacked
                      (Ns__PersistentAccess *message,
                       ProtobufCAllocator *allocator);
-/* Ns__PersistentServer methods */
-void   ns__persistent_server__init
-                     (Ns__PersistentServer         *message);
-size_t ns__persistent_server__get_packed_size
-                     (const Ns__PersistentServer   *message);
-size_t ns__persistent_server__pack
-                     (const Ns__PersistentServer   *message,
-                      uint8_t             *out);
-size_t ns__persistent_server__pack_to_buffer
-                     (const Ns__PersistentServer   *message,
-                      ProtobufCBuffer     *buffer);
-Ns__PersistentServer *
-       ns__persistent_server__unpack
-                     (ProtobufCAllocator  *allocator,
-                      size_t               len,
-                      const uint8_t       *data);
-void   ns__persistent_server__free_unpacked
-                     (Ns__PersistentServer *message,
-                      ProtobufCAllocator *allocator);
 /* Ns__NsPersistentState methods */
 void   ns__ns_persistent_state__init
                      (Ns__NsPersistentState         *message);
@@ -208,9 +168,6 @@ typedef void (*Ns__PersistentFile_Closure)
 typedef void (*Ns__PersistentAccess_Closure)
                  (const Ns__PersistentAccess *message,
                   void *closure_data);
-typedef void (*Ns__PersistentServer_Closure)
-                 (const Ns__PersistentServer *message,
-                  void *closure_data);
 typedef void (*Ns__NsPersistentState_Closure)
                  (const Ns__NsPersistentState *message,
                   void *closure_data);
@@ -223,7 +180,6 @@ typedef void (*Ns__NsPersistentState_Closure)
 extern const ProtobufCMessageDescriptor ns__persistent_user__descriptor;
 extern const ProtobufCMessageDescriptor ns__persistent_file__descriptor;
 extern const ProtobufCMessageDescriptor ns__persistent_access__descriptor;
-extern const ProtobufCMessageDescriptor ns__persistent_server__descriptor;
 extern const ProtobufCMessageDescriptor ns__ns_persistent_state__descriptor;
 
 PROTOBUF_C__END_DECLS

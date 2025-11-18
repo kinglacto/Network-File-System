@@ -7,7 +7,6 @@ Key compliance anchors
 - Transport/wire: 30-byte header (no CRC), protobuf v3, assigned opcodes, CorrId semantics.
 - Security: Tickets minted by the Name Server (NS). SS validates ticket fields (file_id, server_id, op, expiry, user).
 - Client⇄SS data plane: exactly 1 operation per TCP connection; SS closes on terminal response.
-- SS⇄SS replication: exactly 1 operation per TCP connection; SS closes on terminal response.
 - Concurrency: sentence-level exclusive locks for writes; reads always allowed.
 - Logging: required. Include timestamp, role, corr_id, opcode, user, file_id, server_id, source IP/port, destination IP/port, latency, result. Persist to disk under `logs/` only.
 - Error codes: use existing codes. If a new code is needed, add it to error_codes.md as well.
@@ -17,29 +16,31 @@ Key compliance anchors
 ## 1) Process Model & Listeners
 
 - Single process per SS instance.
-- Two TCP listeners (ports configurable):
-  - SS-Client listener (default 7200) handles Client data ops and SS→SS sync pulls.
-  - SS-Control listener (default 7201) handles the persistent control channel with NS.
+- One TCP listener (ports configurable):
+  - SS-Client listener (default 7200) handles Client data ops (READ/WRITE/STREAM/UNDO/CHECKPOINT*).
+- NS-Control is **outbound** from SS:
+  - The NS exposes its SS-Control listener (default 7001).
+  - The SS maintains a single persistent TCP connection **to** that NS-Control endpoint for register/heartbeat/control ops.
 - Client⇄SS: exactly 1 operation per TCP connection; SS closes after final response.
-- SS⇄SS: exactly 1 operation per TCP connection; SS closes after final response.
 
 ---
 
 ## 2) On-Disk Layout
 
-Root directory: `/var/ss/data`.
+Root directory: `data_root`, which by default is the **current working directory** (`.`) at the time the SS process is started. This can still be overridden via CLI/env, but in the common case all data lives directly under the directory where `ss_main` is run.
 
 ### 2.1 Global files in root
 
 - `files.json` (JSON): persistent mapping of `file_id` to `filename`.
-- `server.meta` (JSON): stores `{ server_id: u64, free_bytes: u64, files_count: u64, busy: u64 }`. Update on startup and every heartbeat.
+- `server.meta` (JSON): stores `{ free_bytes: u64, files_count: u64, busy: u64 }`. Update on startup and every heartbeat.
+  - **Server IDs are never persisted**. On every process start, the SS registers with `server_id = 0` and accepts the fresh `assigned_server_id` provided by the NS for that run.
 - `logs/`: directory for structured logs.
 
 ### 2.2 Per-file directory
 
-`/var/ss/data/<file_id>/`
+`${data_root}/<file_id>/`
 
-- `original.txt`: base content of the file (UTF-8). After compaction or replication, the entire current file lives here.  
+- `original.txt`: base content of the file (UTF-8). After compaction, the entire current file lives here.  
 - `append.txt`: append-only store for all newly created sentence bodies (UTF-8). Never truncated except by compaction/reset workflows.
 - `.metadata`: metadata file for this `file_id` with fields  
   `{ file_id, filename, owner, size_bytes, word_count, char_count, created_unix, updated_unix, last_access_unix, version }`. No ACLs stored here.
@@ -47,8 +48,8 @@ Root directory: `/var/ss/data`.
 - `.idx`: compact in-order snapshot of the current **sentence linked list** layout. Each entry describes a sentence node as a slice `(buf, start, end, sentence_id)`; the on-disk order is the in-file order.
 
   > **Important:** `.idx` is the persisted layout of the sentence linked list. `original.txt` and `append.txt` store the actual bytes; `.idx` tells us which slices form the current logical file.  
-  > `.idx` is fully rewritten from the in-memory sentence list after every commit/undo/revert/replication/compaction.  
-  > If `.idx` is missing or corrupt at startup, the SS MUST rebuild the sentence list by tokenizing `original.txt` **only**, truncate `append.txt`, then write a fresh `.idx` and continue. In this rare case, edits that had been committed but not yet folded into `original.txt` (via compaction/replication) are lost; this trade-off is acceptable for this project.
+  > `.idx` is fully rewritten from the in-memory sentence list after every commit/undo/revert/compaction.  
+  > If `.idx` is missing or corrupt at startup, the SS MUST rebuild the sentence list by tokenizing `original.txt` **only**, truncate `append.txt`, then write a fresh `.idx` and continue. In this rare case, edits that had been committed but not yet folded into `original.txt` (via compaction) are lost; this trade-off is acceptable for this project.
 
 - `checkpoints/`: snapshot files by tag, named `checkpoints/<tag>.snap`. Each snapshot is a full materialization of the file state at checkpoint time.
 
@@ -63,8 +64,12 @@ Root directory: `/var/ss/data`.
 
 ## 3) Threading Model
 
-- One **Acceptor** thread handles both listeners (SS-Client and SS-Control).
-- One dedicated **NS Worker** thread handles the SS-Control listener and the single persistent NS control connection synchronously (blocking I/O with socket timeouts).
+- One **Acceptor** thread owns the SS-Client listener and accepts client data connections only.
+- One dedicated **NS Control** thread maintains the single persistent outbound NS-Control connection synchronously (blocking I/O with socket timeouts):
+  - Connects to NS, performs `OP_SS_REGISTER` handshake, and then:
+    - periodically sends `OP_SS_HEARTBEAT`,
+    - processes inbound NS→SS control requests (`OP_SS_CREATE`, `OP_SS_DELETE`, `OP_SS_LIST_FILES`, `OP_SS_FETCH_FILE`, `OP_SS_FILE_METADATA_REQUEST`) and sends corresponding responses.
+  - From NS’s point of view, this uses the NS’s own SS-worker threads; on the SS side there is no separate listener, only this control thread.
 - Client connections (SS-Client) use a **1-fd/1-worker** model:
   - Each accepted client fd is assigned to a single Worker thread that exclusively serves that fd until the operation completes and the socket closes.
   - The WorkerPool maintains exactly **10 fixed worker threads** that remain alive (idle if unassigned) for the entire process lifetime; this is in addition to the dedicated NS control thread.
@@ -98,7 +103,7 @@ Global structures:
 
 - `BufferId`: `ORIG = 0`, `APPEND = 1`.
 - Both buffers are treated as immutable byte arrays:
-  - `original.txt` is rewritten only by compaction, replication, checkpoint-revert, or undo.
+- `original.txt` is rewritten only by compaction, checkpoint-revert, or undo.
   - `append.txt` only grows (append-only) between compactions or full rewrites.
 - Each **sentence node** references a contiguous byte slice in exactly one buffer.
 
@@ -130,6 +135,10 @@ The concatenation of `buf[start..end]` across nodes in list order reconstructs t
   - For “append new sentence” (`sentence_number = sentence_count + 1`): a special key `(file_id, APPEND_SENTINEL)`.
 - At `WRITE_BEGIN`, the SS uses the public `sentence_number` **once** to locate the relevant node (or append sentinel). After that, it only uses `sentence_id`/APPEND_SENTINEL.
 - If the lock is already held by another `(fd, CorrId)`, the SS responds with `FILE_LOCKED`.
+- Long-running WRITE sessions are governed purely by these sentence locks:
+  - multiple clients may concurrently edit different sentences in the same file (distinct lock keys),
+  - only the **commit/undo/revert** phase takes a short-lived exclusive `file_guard` to update the shared sentence list and metadata atomically.
+  - Reads always take `file_guard` in **shared** mode and are allowed concurrently with ongoing WRITE sessions; they may observe either the pre- or post-commit state, but never a torn structure.
 
 ### 4.6 List core APIs (internal)
 
@@ -230,9 +239,6 @@ Control opcodes and behavior follow the HLD:
   - Reply with the current `FileSummary` from `.metadata`.
 - **OP_SS_FILE_UPDATE_NOTIFY** (SS→NS):
   - Send after every state-changing operation (write commit, undo, checkpoint revert, checkpoint create if desired).
-- **OP_SS_SYNC_REQUEST** (NS→Replica):
-  - Handled as described in §8.
-
 ---
 
 ## 7) Data Plane (Client⇄SS)
@@ -387,36 +393,6 @@ On `ClientWriteCommitReq` for `(fd, CorrId)`:
 12. Respond `ClientWriteCommitResp{status=OK, new_version}` and close the socket.
 
 If any error occurs after step 6, the operation fails but the journal still contains the `before_bytes` snapshot so a user UNDO can restore the previous state.
-
----
-
-## 8) Replication (SS⇄SS)
-
-Replication uses the wire protocol from the HLD.
-
-1. On `OP_SS_SYNC_REQUEST` from NS, the Replica SS receives `{file_id, primary_server_id, sync_ticket}` where `sync_ticket.operation == "SYNC"`.
-2. Replica opens an **SS-Client** TCP connection to the Primary using `server_addr:server_port` from `sync_ticket`.
-3. Replica sends `OP_SS_SYNC_PULL{ticket}`.
-4. Primary streams:
-
-   - First: `SsSyncPullMeta{summary}` (`F_RESP|F_MORE`).
-   - Zero or more `SsSyncPullChunk{data}` frames (`F_RESP|F_MORE`) containing the full file bytes.
-   - Final: `SsSyncPullDone{status, version}` (`F_RESP`).
-
-5. Replica acquires `file_guard[file_id]` in **exclusive** mode and:
-
-   - Writes the streamed bytes into `original.txt` (overwrite and truncate).
-   - Truncates `append.txt` to zero length.
-   - Resets `.journal` to EMPTY.
-   - Writes `.metadata` using `summary` fields, including `version`.
-   - Rebuilds the sentence linked list by tokenizing `original.txt`.
-   - Persists the new `.idx` snapshot and `fsync`s.
-
-6. Replica releases `file_guard[file_id]`.
-7. Replica sends `OP_SS_SYNC_RESULT{file_id, success=true, note="", new_version=summary.version, status=OK}` to NS.
-8. Optionally send `OP_SS_FILE_UPDATE_NOTIFY` to NS as well.
-
----
 
 ## 9) Journaling / UNDO & Crash Recovery
 

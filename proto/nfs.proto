@@ -10,7 +10,7 @@ message Status {
 }
 
 message Ticket {
-  string server_addr = 1;   // always provided, even for replica tickets
+  string server_addr = 1;   // always provided
   uint32 server_port = 2;   // always provided
   uint64 file_id = 3;
   uint64 user_id = 4;
@@ -161,19 +161,6 @@ message SsFileMetadataResp {
   FileSummary summary = 2;
 }
 
-message SsSyncRequest {
-  uint64 file_id = 1;
-  uint64 primary_server_id = 2;
-  Ticket sync_ticket = 3;
-}
-message SsSyncResult {
-  uint64 file_id = 1;
-  bool success = 2;
-  string note = 3;
-  uint64 new_version = 4;
-  Status status = 5;
-}
-
 // Client <-> SS -------------------------------------------------------------
 message ClientReadReq { Ticket ticket = 1; }
 message ReadChunk { bytes data = 1; }
@@ -219,7 +206,3 @@ message ClientCheckpointListResp {
 }
 
 // SS <-> SS -----------------------------------------------------------------
-message SsSyncPullReq { Ticket ticket = 1; }
-message SsSyncPullMeta { FileSummary summary = 1; }
-message SsSyncPullChunk { bytes data = 1; }
-message SsSyncPullDone { Status status = 1; uint64 version = 2; }

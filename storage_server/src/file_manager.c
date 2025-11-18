@@ -114,6 +114,8 @@ static FileState *file_state_create(const SsConfig *cfg, uint64_t file_id) {
     state->next_sentence_id = 1;
     state->append_size = 0;
     state->loaded = 0;
+    state->active_readers = 0;
+    state->deleting = 0;
     struct stat st;
     if (stat(state->append_path, &st) == 0) {
         state->append_size = (uint64_t)st.st_size;
@@ -298,6 +300,39 @@ static int load_idx(FileState *state) {
             return -1;
         }
         sentence_list_append(state, node);
+    }
+    /* Validate that all sentence slices fall within current buffer sizes.
+       If this fails (e.g., after a crash where append.txt was truncated
+       but .idx was not rewritten), treat the index as corrupt so the
+       caller can rebuild from original.txt. */
+    struct stat st;
+    uint64_t orig_size = 0;
+    uint64_t append_size = 0;
+    if (stat(state->original_path, &st) == 0 && S_ISREG(st.st_mode)) {
+        orig_size = (uint64_t)st.st_size;
+    }
+    if (stat(state->append_path, &st) == 0 && S_ISREG(st.st_mode)) {
+        append_size = (uint64_t)st.st_size;
+    }
+    SentenceNode *cur = state->head;
+    while (cur) {
+        uint64_t end = cur->end;
+        if (cur->buf == SS_BUFFER_ORIGINAL) {
+            if (end > orig_size) {
+                file_state_clear_sentences(state);
+                fclose(fp);
+                errno = EINVAL;
+                return -1;
+            }
+        } else {
+            if (end > append_size) {
+                file_state_clear_sentences(state);
+                fclose(fp);
+                errno = EINVAL;
+                return -1;
+            }
+        }
+        cur = cur->next;
     }
     fclose(fp);
     state->next_sentence_id = next_id > 0 ? next_id : state->sentence_count + 1;
@@ -1313,6 +1348,18 @@ int ss_file_compact(struct SsContext *ctx, FileManager *mgr, uint64_t file_id) {
     ss_file_snapshot_idx(state);
     pthread_rwlock_unlock(&state->guard);
     return 0;
+}
+
+int ss_file_touch_last_access(FileState *state) {
+    if (!state) {
+        errno = EINVAL;
+        return -1;
+    }
+    pthread_rwlock_wrlock(&state->guard);
+    state->metadata.last_access_unix = time(NULL);
+    int rc = ss_file_save_metadata(state);
+    pthread_rwlock_unlock(&state->guard);
+    return rc;
 }
 
 static int ensure_directory(const char *path) {

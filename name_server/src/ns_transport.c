@@ -17,11 +17,15 @@
 
 static void ns_corr_to_string(const uint8_t corr_id[16], char out[37]) {
     static const char hex[] = "0123456789abcdef";
+    int pos = 0;
     for (int i = 0; i < 16; ++i) {
-        out[i * 2] = hex[(corr_id[i] >> 4) & 0xF];
-        out[i * 2 + 1] = hex[corr_id[i] & 0xF];
+        if (i == 4 || i == 6 || i == 8 || i == 10) {
+            out[pos++] = '-';
+        }
+        out[pos++] = hex[(corr_id[i] >> 4) & 0xF];
+        out[pos++] = hex[corr_id[i] & 0xF];
     }
-    out[32] = '\0';
+    out[pos] = '\0';
 }
 
 void ns_frame_reader_init(NsFrameReader *reader) {
@@ -73,8 +77,8 @@ static int ns_parse_header(NsFrameReader *reader, NsLogger *logger) {
     }
     char corr_buf[37];
     ns_corr_to_string(reader->header.corr_id, corr_buf);
-    NS_LOG_INFO(logger, "RX hdr opcode=0x%04x flags=0x%04x len=%u corr=%s",
-                reader->header.opcode, reader->header.flags, reader->header.payload_len, corr_buf);
+    ns_logger_log(logger, "DEBUG", "RX hdr opcode=0x%04x flags=0x%04x len=%u corr=%s",
+                  reader->header.opcode, reader->header.flags, reader->header.payload_len, corr_buf);
     reader->stage = NS_FRAME_STAGE_PAYLOAD;
     reader->have = 0;
     if (reader->header.payload_len == 0) {

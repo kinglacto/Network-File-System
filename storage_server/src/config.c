@@ -7,7 +7,8 @@
 #include <string.h>
 
 #define DEFAULT_NS_HOST "127.0.0.1"
-#define DEFAULT_DATA_ROOT "/var/ss/data"
+/* By default, store all SS data relative to the current working directory. */
+#define DEFAULT_DATA_ROOT "."
 
 enum {
     OPT_NS_HOST = 1000,

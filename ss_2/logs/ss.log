@@ -1,0 +1,61 @@
+2025-11-18T16:39:05.315Z [DEBUG] Connected to NS 127.0.0.1:7001, starting handshake
+2025-11-18T16:39:05.315Z [INFO] TX fd=6 opcode=0x0101(OP_SS_REGISTER) flags=0x0001 len=72 corr=12359ead-855a-475e-b292-81b0f9a996e1
+2025-11-18T16:39:05.315Z [DEBUG] Handshake: waiting for register response (blocking)
+2025-11-18T16:39:05.315Z [INFO] RX fd=6 opcode=0x0101(OP_SS_REGISTER) flags=0x0002 len=4 corr=12359ead-855a-475e-b292-81b0f9a996e1
+2025-11-18T16:39:05.315Z [DEBUG] Handshake: received opcode=0x0101 flags=0x0002
+2025-11-18T16:39:05.315Z [INFO] Handshake: register response code=0 assigned_server_id=2
+2025-11-18T16:39:05.315Z [INFO] Handshake with NS succeeded, server_id=2
+2025-11-18T16:39:05.316Z [INFO] TX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0001 len=8 corr=fb0eaed2-c53b-4961-928e-602c571bc1b8
+2025-11-18T16:39:05.316Z [INFO] RX fd=6 opcode=0x0112(OP_SS_LIST_FILES) flags=0x0001 len=2 corr=29a11c69-0000-0000-0200-000000000000
+2025-11-18T16:39:05.316Z [DEBUG] Control channel received opcode=0x0112 flags=0x0001
+2025-11-18T16:39:05.316Z [INFO] TX fd=6 opcode=0x0112(OP_SS_LIST_FILES) flags=0x0002 len=54 corr=29a11c69-0000-0000-0200-000000000000
+2025-11-18T16:39:05.357Z [INFO] RX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0002 len=2 corr=fb0eaed2-c53b-4961-928e-602c571bc1b8
+2025-11-18T16:39:05.357Z [DEBUG] Control channel received opcode=0x0102 flags=0x0002
+2025-11-18T16:39:10.485Z [INFO] TX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0001 len=8 corr=5e20379d-5b4c-4f7a-a303-3f8ada65ca87
+2025-11-18T16:39:10.526Z [INFO] RX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0002 len=2 corr=5e20379d-5b4c-4f7a-a303-3f8ada65ca87
+2025-11-18T16:39:10.527Z [DEBUG] Control channel received opcode=0x0102 flags=0x0002
+2025-11-18T16:39:13.611Z [INFO] RX fd=5 opcode=0x0201(OP_CLIENT_READ) flags=0x0001 len=36 corr=2b553518-a6f4-4133-b965-b1ee9a83874b
+2025-11-18T16:39:13.611Z [INFO] TX fd=5 opcode=0x0201(OP_CLIENT_READ) flags=0x000a len=13 corr=2b553518-a6f4-4133-b965-b1ee9a83874b
+2025-11-18T16:39:13.614Z [INFO] role=SS event=client-op corr=2b553518-a6f4-4133-b965-b1ee9a83874b opcode=0x0201(OP_CLIENT_READ) user=1 file=1 server=2 src=127.0.0.1:45346 dst=0.0.0.0:7302 latency=0.000ms err=0 result=READ_OK
+2025-11-18T16:39:13.614Z [INFO] TX fd=5 opcode=0x0201(OP_CLIENT_READ) flags=0x0002 len=8 corr=2b553518-a6f4-4133-b965-b1ee9a83874b
+2025-11-18T16:39:13.614Z [DEBUG] Closing client connection fd=5
+2025-11-18T16:39:15.669Z [INFO] TX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0001 len=8 corr=c4a29c52-9294-4e88-868d-8fe2c480c16e
+2025-11-18T16:39:15.710Z [INFO] RX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0002 len=2 corr=c4a29c52-9294-4e88-868d-8fe2c480c16e
+2025-11-18T16:39:15.710Z [DEBUG] Control channel received opcode=0x0102 flags=0x0002
+2025-11-18T16:39:16.620Z [INFO] RX fd=7 opcode=0x0205(OP_CLIENT_STREAM) flags=0x0001 len=38 corr=9be8d32c-a45f-45b1-b766-7f5506c0b45b
+2025-11-18T16:39:16.620Z [INFO] TX fd=7 opcode=0x0205(OP_CLIENT_STREAM) flags=0x000a len=7 corr=9be8d32c-a45f-45b1-b766-7f5506c0b45b
+2025-11-18T16:39:16.721Z [INFO] TX fd=7 opcode=0x0205(OP_CLIENT_STREAM) flags=0x000a len=7 corr=9be8d32c-a45f-45b1-b766-7f5506c0b45b
+2025-11-18T16:39:16.824Z [INFO] role=SS event=client-op corr=9be8d32c-a45f-45b1-b766-7f5506c0b45b opcode=0x0205(OP_CLIENT_STREAM) user=1 file=1 server=2 src=127.0.0.1:45360 dst=0.0.0.0:7302 latency=0.000ms err=0 result=STREAM_OK
+2025-11-18T16:39:16.824Z [INFO] TX fd=7 opcode=0x0205(OP_CLIENT_STREAM) flags=0x0002 len=8 corr=9be8d32c-a45f-45b1-b766-7f5506c0b45b
+2025-11-18T16:39:16.824Z [DEBUG] Closing client connection fd=7
+2025-11-18T16:39:20.853Z [INFO] TX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0001 len=8 corr=2f17093e-7eb1-4209-83ca-124aa1dcf99c
+2025-11-18T16:39:20.894Z [INFO] RX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0002 len=2 corr=2f17093e-7eb1-4209-83ca-124aa1dcf99c
+2025-11-18T16:39:20.894Z [DEBUG] Control channel received opcode=0x0102 flags=0x0002
+2025-11-18T16:39:25.046Z [INFO] RX fd=5 opcode=0x0202(OP_CLIENT_WRITE_BEGIN) flags=0x0001 len=41 corr=69ff536d-7b76-423f-8384-af4572982cdb
+2025-11-18T16:39:25.046Z [INFO] TX fd=5 opcode=0x0202(OP_CLIENT_WRITE_BEGIN) flags=0x0002 len=6 corr=69ff536d-7b76-423f-8384-af4572982cdb
+2025-11-18T16:39:26.038Z [INFO] TX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0001 len=10 corr=495247ec-a689-4e61-89a4-2e966baf9531
+2025-11-18T16:39:26.079Z [INFO] RX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0002 len=2 corr=495247ec-a689-4e61-89a4-2e966baf9531
+2025-11-18T16:39:26.079Z [DEBUG] Control channel received opcode=0x0102 flags=0x0002
+2025-11-18T16:39:28.024Z [INFO] RX fd=5 opcode=0x0203(OP_CLIENT_WRITE_APPLY) flags=0x0001 len=16 corr=69ff536d-7b76-423f-8384-af4572982cdb
+2025-11-18T16:39:28.025Z [INFO] TX fd=5 opcode=0x0203(OP_CLIENT_WRITE_APPLY) flags=0x0002 len=6 corr=69ff536d-7b76-423f-8384-af4572982cdb
+2025-11-18T16:39:29.775Z [INFO] RX fd=5 opcode=0x0204(OP_CLIENT_WRITE_COMMIT) flags=0x0001 len=0 corr=69ff536d-7b76-423f-8384-af4572982cdb
+2025-11-18T16:39:29.779Z [INFO] TX fd=6 opcode=0x0114(OP_SS_FILE_UPDATE_NOTIFY) flags=0x0001 len=52 corr=c4228866-9d63-44c9-a26e-34e4ce0e8da9
+2025-11-18T16:39:29.779Z [INFO] role=SS event=client-op corr=69ff536d-7b76-423f-8384-af4572982cdb opcode=0x0204(OP_CLIENT_WRITE_COMMIT) user=1 file=1 server=2 src=127.0.0.1:40984 dst=0.0.0.0:7302 latency=0.000ms err=0 result=WRITE_COMMIT_OK
+2025-11-18T16:39:29.780Z [INFO] TX fd=5 opcode=0x0204(OP_CLIENT_WRITE_COMMIT) flags=0x0002 len=8 corr=69ff536d-7b76-423f-8384-af4572982cdb
+2025-11-18T16:39:29.780Z [DEBUG] Closing client connection fd=5
+2025-11-18T16:39:29.821Z [INFO] RX fd=6 opcode=0x0114(OP_SS_FILE_UPDATE_NOTIFY) flags=0x0002 len=2 corr=c4228866-9d63-44c9-a26e-34e4ce0e8da9
+2025-11-18T16:39:29.821Z [DEBUG] Control channel received opcode=0x0114 flags=0x0002
+2025-11-18T16:39:31.861Z [INFO] TX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0001 len=8 corr=4b2a666b-dc67-4276-b501-ccaa401040ef
+2025-11-18T16:39:31.902Z [INFO] RX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0002 len=2 corr=4b2a666b-dc67-4276-b501-ccaa401040ef
+2025-11-18T16:39:31.902Z [DEBUG] Control channel received opcode=0x0102 flags=0x0002
+2025-11-18T16:39:35.022Z [INFO] RX fd=7 opcode=0x0205(OP_CLIENT_STREAM) flags=0x0001 len=38 corr=b3638a20-5bf2-4db2-9ecb-b552d9e189d5
+2025-11-18T16:39:35.022Z [INFO] TX fd=7 opcode=0x0205(OP_CLIENT_STREAM) flags=0x000a len=7 corr=b3638a20-5bf2-4db2-9ecb-b552d9e189d5
+2025-11-18T16:39:35.122Z [INFO] TX fd=7 opcode=0x0205(OP_CLIENT_STREAM) flags=0x000a len=8 corr=b3638a20-5bf2-4db2-9ecb-b552d9e189d5
+2025-11-18T16:39:35.222Z [INFO] TX fd=7 opcode=0x0205(OP_CLIENT_STREAM) flags=0x000a len=7 corr=b3638a20-5bf2-4db2-9ecb-b552d9e189d5
+2025-11-18T16:39:35.323Z [INFO] TX fd=7 opcode=0x0205(OP_CLIENT_STREAM) flags=0x000a len=7 corr=b3638a20-5bf2-4db2-9ecb-b552d9e189d5
+2025-11-18T16:39:35.425Z [INFO] role=SS event=client-op corr=b3638a20-5bf2-4db2-9ecb-b552d9e189d5 opcode=0x0205(OP_CLIENT_STREAM) user=1 file=1 server=2 src=127.0.0.1:60066 dst=0.0.0.0:7302 latency=0.000ms err=0 result=STREAM_OK
+2025-11-18T16:39:35.425Z [INFO] TX fd=7 opcode=0x0205(OP_CLIENT_STREAM) flags=0x0002 len=8 corr=b3638a20-5bf2-4db2-9ecb-b552d9e189d5
+2025-11-18T16:39:35.425Z [DEBUG] Closing client connection fd=7
+2025-11-18T16:39:37.044Z [INFO] TX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0001 len=8 corr=29577f6d-8b1a-4f16-b840-fdf391dfdbbb
+2025-11-18T16:39:37.086Z [INFO] RX fd=6 opcode=0x0102(OP_SS_HEARTBEAT) flags=0x0002 len=2 corr=29577f6d-8b1a-4f16-b840-fdf391dfdbbb
+2025-11-18T16:39:37.086Z [DEBUG] Control channel received opcode=0x0102 flags=0x0002

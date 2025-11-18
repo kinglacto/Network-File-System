@@ -21,7 +21,6 @@
 
 #define BASE_WORKER_COUNT 10
 #define CLIENT_BACKLOG 128
-#define HEARTBEAT_INTERVAL_SEC 60
 #define COMPACTION_INTERVAL_SEC 180
 #define COMPACTION_THRESHOLD_BYTES (256 * 1024)
 
@@ -52,9 +51,28 @@ static int handle_ss_delete(SsRuntime *rt, int fd, const SsFrameHeader *hdr, con
 static int handle_ss_list_files(SsRuntime *rt, int fd, const SsFrameHeader *hdr);
 static int handle_ss_fetch_file(SsRuntime *rt, int fd, const SsFrameHeader *hdr, const uint8_t *payload);
 static int handle_ss_metadata_request(SsRuntime *rt, int fd, const SsFrameHeader *hdr, const uint8_t *payload);
-static int handle_ss_sync_request(SsRuntime *rt, int fd, const SsFrameHeader *hdr, const uint8_t *payload);
 static int send_status_response(int fd, uint16_t opcode, const uint8_t corr_id[16], uint32_t code, const char *message);
 static void *maintenance_thread_main(void *arg);
+
+static int heartbeat_interval_sec(void) {
+    static int cached = 0;
+    if (cached > 0) {
+        return cached;
+    }
+    const char *env = getenv("HEARTBEAT");
+    if (env && *env) {
+        char *end = NULL;
+        long v = strtol(env, &end, 10);
+        if (end != env && v > 0 && v < 3600) {
+            cached = (int)v;
+            ss_log_msg("INFO", "Using HEARTBEAT=%lds for NS heartbeat interval", v);
+            return cached;
+        }
+        ss_log_msg("WARN", "Ignoring invalid HEARTBEAT value: %s", env);
+    }
+    cached = 5;
+    return cached;
+}
 
 int ss_runtime_run(const SsConfig *cfg, SsServerMeta *meta) {
     SsRuntime rt;
@@ -158,7 +176,7 @@ static void *control_thread_main(void *arg) {
         int64_t last_hb = 0;
         while (!ss_context_is_shutting_down(&rt->ctx)) {
             int64_t now = now_monotonic_ms();
-            if (now - last_hb >= HEARTBEAT_INTERVAL_SEC * 1000) {
+            if (now - last_hb >= (int64_t)heartbeat_interval_sec() * 1000) {
                 if (send_heartbeat(rt, fd) != 0) {
                     ss_log_msg("WARN", "Heartbeat send failed (%s)", strerror(errno));
                     break;
@@ -223,7 +241,7 @@ static int control_handshake(SsRuntime *rt, int fd) {
         uint32_t code = resp->status ? resp->status->error_code : SS_ERR_INTERNAL;
         ss_log_msg("INFO", "Handshake: register response code=%u assigned_server_id=%llu",
                    code, (unsigned long long)resp->assigned_server_id);
-        if (code != SS_ERR_OK) {
+    if (code != SS_ERR_OK) {
             nfs__ss_register_resp__free_unpacked(resp, NULL);
             errno = EPROTO;
             return -1;
@@ -268,7 +286,8 @@ static int send_register(SsRuntime *rt, int fd) {
         }
     }
     Nfs__SsRegisterReq req = NFS__SS_REGISTER_REQ__INIT;
-    req.server_id = ss_context_get_server_id(ctx);
+    /* Always request a fresh server_id from NS; SS does not reuse IDs across restarts. */
+    req.server_id = 0;
     req.ss_client_addr = (char *)ctx->config.client_bind_addr;
     req.ss_client_port = ctx->config.client_bind_port;
     req.ss_control_addr = (char *)ctx->config.control_bind_addr;
@@ -286,18 +305,31 @@ static int send_register(SsRuntime *rt, int fd) {
 
 static int send_heartbeat(SsRuntime *rt, int fd) {
     SsContext *ctx = &rt->ctx;
-    SsServerMeta meta = ctx->meta;
-    ss_layout_refresh_free_bytes(&ctx->config, &meta);
+    SsServerMeta meta;
+    pthread_mutex_lock(&ctx->meta_lock);
+    meta = ctx->meta;
+    pthread_mutex_unlock(&ctx->meta_lock);
+    if (ss_layout_refresh_free_bytes(&ctx->config, &meta) != 0) {
+        meta.free_bytes = 0;
+    }
     SsCatalogEntry *entries = NULL;
     size_t file_count = 0;
     if (ss_catalog_list(&ctx->catalog, &entries, &file_count) == 0) {
         free(entries);
     }
+    uint64_t busy = ss_context_busy(ctx);
+    pthread_mutex_lock(&ctx->meta_lock);
+    ctx->meta.free_bytes = meta.free_bytes;
+    ctx->meta.files_count = file_count;
+    ctx->meta.busy = busy;
+    meta = ctx->meta;
+    ss_layout_save_server_meta(&ctx->config, &ctx->meta);
+    pthread_mutex_unlock(&ctx->meta_lock);
     Nfs__SsHeartbeat hb = NFS__SS_HEARTBEAT__INIT;
-    hb.server_id = ss_context_get_server_id(ctx);
+    hb.server_id = meta.server_id;
     hb.free_bytes = meta.free_bytes;
-    hb.files = file_count;
-    hb.busy = ss_context_busy(ctx);
+    hb.files = meta.files_count;
+    hb.busy = meta.busy;
     uint8_t corr_id[16];
     ss_uuid_v4(corr_id);
     return ss_transport_send_proto(fd, OP_SS_HEARTBEAT, SS_FLAG_REQ, corr_id, &hb.base);
@@ -322,8 +354,6 @@ static int handle_control_frame(SsRuntime *rt, int fd, const SsFrameHeader *hdr,
                 return handle_ss_fetch_file(rt, fd, hdr, payload);
             case OP_SS_FILE_METADATA_REQUEST:
                 return handle_ss_metadata_request(rt, fd, hdr, payload);
-            case OP_SS_SYNC_REQUEST:
-                return handle_ss_sync_request(rt, fd, hdr, payload);
             default:
                 return send_status_response(fd, hdr->opcode, hdr->corr_id, SS_ERR_NOT_IMPLEMENTED, "Opcode not supported");
         }
@@ -358,10 +388,40 @@ static int handle_ss_delete(SsRuntime *rt, int fd, const SsFrameHeader *hdr, con
     uint32_t code = SS_ERR_OK;
     if (req->server_id != 0 && req->server_id != ss_context_get_server_id(&rt->ctx)) {
         code = SS_ERR_FORBIDDEN;
-    } else if (ss_file_delete(&rt->ctx.file_manager, req->file_id) != 0) {
-        code = (errno == ENOENT) ? SS_ERR_NOT_FOUND : SS_ERR_INTERNAL;
-    } else if (ss_catalog_remove(&rt->ctx.catalog, req->file_id) != 0) {
-        code = SS_ERR_INTERNAL;
+    } else {
+        FileState *state = ss_file_manager_get(&rt->ctx.file_manager, req->file_id);
+        int locked = 0;
+        if (state) {
+            pthread_mutex_lock(&state->state_lock);
+            if (state->deleting) {
+                locked = 1;
+            } else {
+                state->deleting = 1;
+                if (state->active_readers > 0) {
+                    locked = 1;
+                    state->deleting = 0;
+                }
+            }
+            pthread_mutex_unlock(&state->state_lock);
+        }
+        if (!locked && ss_sentence_lock_has_file(&rt->ctx, req->file_id)) {
+            locked = 1;
+        }
+        if (locked) {
+            code = SS_ERR_FILE_LOCKED;
+        } else {
+            int rc = ss_file_delete(&rt->ctx.file_manager, req->file_id);
+            if (rc != 0) {
+                code = (errno == ENOENT) ? SS_ERR_NOT_FOUND : SS_ERR_INTERNAL;
+                if (state) {
+                    pthread_mutex_lock(&state->state_lock);
+                    state->deleting = 0;
+                    pthread_mutex_unlock(&state->state_lock);
+                }
+            } else if (ss_catalog_remove(&rt->ctx.catalog, req->file_id) != 0) {
+                code = SS_ERR_INTERNAL;
+            }
+        }
     }
     nfs__ss_delete_req__free_unpacked(req, NULL);
     return send_status_response(fd, OP_SS_DELETE, hdr->corr_id, code, code == SS_ERR_OK ? "OK" : "ERROR");
@@ -503,12 +563,6 @@ static int handle_ss_metadata_request(SsRuntime *rt, int fd, const SsFrameHeader
     return rc;
 }
 
-static int handle_ss_sync_request(SsRuntime *rt, int fd, const SsFrameHeader *hdr, const uint8_t *payload) {
-    (void)rt;
-    (void)payload;
-    return send_status_response(fd, OP_SS_SYNC_REQUEST, hdr->corr_id, SS_ERR_NOT_IMPLEMENTED, "Sync not implemented");
-}
-
 static int send_status_response(int fd, uint16_t opcode, const uint8_t corr_id[16], uint32_t code, const char *message) {
     Nfs__Status status = NFS__STATUS__INIT;
     status.error_code = code;
@@ -533,13 +587,6 @@ static int send_status_response(int fd, uint16_t opcode, const uint8_t corr_id[1
             resp.status = &status;
             msg = &resp.base;
             return ss_transport_send_proto(fd, OP_SS_FILE_METADATA_RESP, SS_FLAG_RESP | (code ? SS_FLAG_ERROR : 0), corr_id, msg);
-        }
-        case OP_SS_SYNC_REQUEST: {
-            Nfs__SsSyncResult resp = NFS__SS_SYNC_RESULT__INIT;
-            resp.status = &status;
-            resp.success = (code == SS_ERR_OK);
-            msg = &resp.base;
-            return ss_transport_send_proto(fd, OP_SS_SYNC_RESULT, SS_FLAG_RESP | (code ? SS_FLAG_ERROR : 0), corr_id, msg);
         }
         default:
             break;

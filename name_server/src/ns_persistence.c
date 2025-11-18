@@ -158,10 +158,9 @@ int ns_persist_append_entry(NsPersistCtx *ctx, const NsJournalEntry *entry) {
         ns_escape_string(entry->data.add_file.owner_username, owner, sizeof(owner));
         if (fprintf(ctx->journal_fp,
                     "{\"ts\":%" PRIu64 ",\"op\":\"add_file\",\"file_id\":%" PRIu64 ",\"filename\":\"%s\","
-                    "\"owner_user_id\":%" PRIu64 ",\"owner\":\"%s\",\"primary_server_id\":%" PRIu64 "}\n",
+                    "\"owner_user_id\":%" PRIu64 ",\"owner\":\"%s\"}\n",
                     ts, entry->data.add_file.file_id, fname,
-                    entry->data.add_file.owner_user_id, owner,
-                    entry->data.add_file.primary_server_id) < 0) {
+                    entry->data.add_file.owner_user_id, owner) < 0) {
             err = -1;
         }
         break;
@@ -270,8 +269,7 @@ static int ns_apply_entry(NsState *state, const NsJournalEntry *entry) {
         return ns_state_add_file(state, entry->data.add_file.file_id,
                                  entry->data.add_file.filename,
                                  entry->data.add_file.owner_user_id,
-                                 entry->data.add_file.owner_username,
-                                 entry->data.add_file.primary_server_id) ? 0 : -1;
+                                 entry->data.add_file.owner_username) ? 0 : -1;
     case NS_JOURNAL_OP_SET_ACL:
         return ns_state_set_access(state, entry->data.set_acl.file_id,
                                    entry->data.set_acl.user_id,
@@ -281,11 +279,7 @@ static int ns_apply_entry(NsState *state, const NsJournalEntry *entry) {
                                entry->data.remove_acl.user_id);
         return 0;
     case NS_JOURNAL_OP_REGISTER_SERVER:
-        return ns_state_add_server(state, entry->data.register_server.server_id,
-                                   entry->data.register_server.client_addr,
-                                   entry->data.register_server.client_port,
-                                   entry->data.register_server.control_addr,
-                                   entry->data.register_server.control_port) ? 0 : -1;
+        return 0;
     case NS_JOURNAL_OP_DELETE_FILE:
         ns_state_remove_file(state, entry->data.delete_file.file_id);
         ns_state_clear_acls(state, entry->data.delete_file.file_id);
@@ -420,8 +414,7 @@ static int ns_parse_journal_line(const char *line, NsJournalEntry *entry) {
     } else if (strcmp(op, "add_file") == 0) {
         entry->op = NS_JOURNAL_OP_ADD_FILE;
         if (!ns_parse_u64(line, "file_id", &entry->data.add_file.file_id) ||
-            !ns_parse_u64(line, "owner_user_id", &entry->data.add_file.owner_user_id) ||
-            !ns_parse_u64(line, "primary_server_id", &entry->data.add_file.primary_server_id)) {
+            !ns_parse_u64(line, "owner_user_id", &entry->data.add_file.owner_user_id)) {
             return -1;
         }
         if (!ns_parse_string(line, "filename", entry->data.add_file.filename,

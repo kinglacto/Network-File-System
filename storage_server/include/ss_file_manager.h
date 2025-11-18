@@ -51,5 +51,6 @@ int ss_file_create(FileManager *mgr, uint64_t file_id, const char *filename, con
 int ss_file_delete(FileManager *mgr, uint64_t file_id);
 int ss_file_list_metadata(FileManager *mgr, SsFileMetadata **metas_out, size_t *count_out);
 int ss_file_compact(struct SsContext *ctx, FileManager *mgr, uint64_t file_id);
+int ss_file_touch_last_access(FileState *state);
 
 #endif

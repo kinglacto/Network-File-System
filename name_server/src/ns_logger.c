@@ -27,7 +27,8 @@ int ns_logger_init(NsLogger *logger, const char *path, bool mirror_stderr) {
         return -1;
     }
     memset(logger, 0, sizeof(*logger));
-    FILE *fp = fopen(path, "a");
+    const char *mode = NS_LOG_PERSISTENT ? "a" : "w";
+    FILE *fp = fopen(path, mode);
     if (!fp) {
         perror("fopen log");
         return -1;
@@ -76,9 +77,9 @@ void ns_logger_log(NsLogger *logger, const char *level, const char *fmt, ...) {
     pthread_mutex_unlock(&logger->mu);
 
     if (logger->to_stderr) {
-        fprintf(stderr, "%s [%s] ", timestamp, level);
-        vfprintf(stderr, fmt, mirror_args);
-        fputc('\n', stderr);
+        fprintf(stdout, "%s [%s] ", timestamp, level);
+        vfprintf(stdout, fmt, mirror_args);
+        fputc('\n', stdout);
     }
     va_end(mirror_args);
     va_end(args);

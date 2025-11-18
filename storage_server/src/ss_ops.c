@@ -132,6 +132,9 @@ static int handle_client_read(SsContext *ctx, SsClientConn *conn, const SsFrameH
         nfs__client_read_req__free_unpacked(req, NULL);
         return send_read_done(conn->fd, hdr->corr_id, code, "Ticket invalid", 0);
     }
+    pthread_mutex_lock(&state->state_lock);
+    state->active_readers++;
+    pthread_mutex_unlock(&state->state_lock);
     pthread_rwlock_rdlock(&state->guard);
     if (ss_file_state_ensure_loaded(state) != 0) {
         pthread_rwlock_unlock(&state->guard);
@@ -145,6 +148,9 @@ static int handle_client_read(SsContext *ctx, SsClientConn *conn, const SsFrameH
         size_t len = 0;
         if (ss_file_read_slice(state, node, &buffer, &len) != 0) {
             pthread_rwlock_unlock(&state->guard);
+            pthread_mutex_lock(&state->state_lock);
+            if (state->active_readers > 0) state->active_readers--;
+            pthread_mutex_unlock(&state->state_lock);
             nfs__client_read_req__free_unpacked(req, NULL);
             log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_INTERNAL, "READ_FAIL");
             return send_read_done(conn->fd, hdr->corr_id, SS_ERR_INTERNAL, "Slice read failure", state->metadata.version);
@@ -157,6 +163,9 @@ static int handle_client_read(SsContext *ctx, SsClientConn *conn, const SsFrameH
             free(buffer);
             if (rc != 0) {
                 pthread_rwlock_unlock(&state->guard);
+                pthread_mutex_lock(&state->state_lock);
+                if (state->active_readers > 0) state->active_readers--;
+                pthread_mutex_unlock(&state->state_lock);
                 nfs__client_read_req__free_unpacked(req, NULL);
                 return rc;
             }
@@ -167,6 +176,10 @@ static int handle_client_read(SsContext *ctx, SsClientConn *conn, const SsFrameH
     }
     uint64_t version = state->metadata.version;
     pthread_rwlock_unlock(&state->guard);
+    ss_file_touch_last_access(state);
+    pthread_mutex_lock(&state->state_lock);
+    if (state->active_readers > 0) state->active_readers--;
+    pthread_mutex_unlock(&state->state_lock);
     log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_OK, "READ_OK");
     nfs__client_read_req__free_unpacked(req, NULL);
     return send_read_done(conn->fd, hdr->corr_id, SS_ERR_OK, "OK", version);
@@ -184,6 +197,9 @@ static int handle_client_stream(SsContext *ctx, SsClientConn *conn, const SsFram
         nfs__client_stream_req__free_unpacked(req, NULL);
         return send_stream_done(conn->fd, hdr->corr_id, code, "Ticket invalid", 0);
     }
+    pthread_mutex_lock(&state->state_lock);
+    state->active_readers++;
+    pthread_mutex_unlock(&state->state_lock);
     pthread_rwlock_rdlock(&state->guard);
     if (ss_file_state_ensure_loaded(state) != 0) {
         pthread_rwlock_unlock(&state->guard);
@@ -197,6 +213,9 @@ static int handle_client_stream(SsContext *ctx, SsClientConn *conn, const SsFram
         size_t len = 0;
         if (ss_file_read_slice(state, node, &buffer, &len) != 0) {
             pthread_rwlock_unlock(&state->guard);
+            pthread_mutex_lock(&state->state_lock);
+            if (state->active_readers > 0) state->active_readers--;
+            pthread_mutex_unlock(&state->state_lock);
             nfs__client_stream_req__free_unpacked(req, NULL);
             free(buffer);
             log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_INTERNAL, "STREAM_FAIL");
@@ -220,6 +239,9 @@ static int handle_client_stream(SsContext *ctx, SsClientConn *conn, const SsFram
                 if (rc != 0) {
                     free(buffer);
                     pthread_rwlock_unlock(&state->guard);
+                    pthread_mutex_lock(&state->state_lock);
+                    if (state->active_readers > 0) state->active_readers--;
+                    pthread_mutex_unlock(&state->state_lock);
                     nfs__client_stream_req__free_unpacked(req, NULL);
                     return rc;
                 }
@@ -232,6 +254,10 @@ static int handle_client_stream(SsContext *ctx, SsClientConn *conn, const SsFram
     }
     uint64_t version = state->metadata.version;
     pthread_rwlock_unlock(&state->guard);
+    ss_file_touch_last_access(state);
+    pthread_mutex_lock(&state->state_lock);
+    if (state->active_readers > 0) state->active_readers--;
+    pthread_mutex_unlock(&state->state_lock);
     log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_OK, "STREAM_OK");
     nfs__client_stream_req__free_unpacked(req, NULL);
     return send_stream_done(conn->fd, hdr->corr_id, SS_ERR_OK, "OK", version);
@@ -432,7 +458,12 @@ static int handle_checkpoint_create(SsContext *ctx, SsClientConn *conn, const Ss
         nfs__client_checkpoint_create_req__free_unpacked(req, NULL);
         return send_status_only(conn->fd, OP_CLIENT_CHECKPOINT_CREATE, hdr->corr_id, SS_ERR_BAD_REQUEST, "Invalid tag");
     }
-    pthread_rwlock_rdlock(&state->guard);
+    pthread_rwlock_wrlock(&state->guard);
+    if (ss_file_state_ensure_loaded(state) != 0) {
+        pthread_rwlock_unlock(&state->guard);
+        nfs__client_checkpoint_create_req__free_unpacked(req, NULL);
+        return send_status_only(conn->fd, OP_CLIENT_CHECKPOINT_CREATE, hdr->corr_id, SS_ERR_INTERNAL, "State unavailable");
+    }
     char *data = NULL;
     size_t len = 0;
     if (ss_file_materialize(state, &data, &len) != 0) {
@@ -442,6 +473,14 @@ static int handle_checkpoint_create(SsContext *ctx, SsClientConn *conn, const Ss
     }
     int rc = save_checkpoint(state, req->tag, data, len);
     free(data);
+    if (rc == 0) {
+        uint64_t new_version = state->metadata.version + 1;
+        time_t now = time(NULL);
+        state->metadata.version = new_version;
+        state->metadata.updated_unix = now;
+        state->metadata.last_access_unix = now;
+        ss_file_save_metadata(state);
+    }
     pthread_rwlock_unlock(&state->guard);
     nfs__client_checkpoint_create_req__free_unpacked(req, NULL);
     if (rc != 0) {
@@ -494,6 +533,7 @@ static int handle_checkpoint_view(SsContext *ctx, SsClientConn *conn, const SsFr
         offset += chunk;
     }
     uint64_t version = state->metadata.version;
+    ss_file_touch_last_access(state);
     free(data);
     nfs__client_checkpoint_view_req__free_unpacked(req, NULL);
     return send_checkpoint_view_done(conn->fd, hdr->corr_id, SS_ERR_OK, "OK", version);
@@ -554,6 +594,13 @@ static int handle_checkpoint_list(SsContext *ctx, SsClientConn *conn, const SsFr
         struct dirent *entry;
         while ((entry = readdir(dir)) != NULL) {
             if (entry->d_name[0] == '.') continue;
+            size_t name_len = strlen(entry->d_name);
+            const char *name = entry->d_name;
+            const char *suffix = ".snap";
+            size_t suffix_len = strlen(suffix);
+            if (name_len <= suffix_len || strcmp(name + name_len - suffix_len, suffix) != 0) {
+                continue;
+            }
             if (count == cap) {
                 size_t new_cap = cap ? cap * 2 : 8;
                 char **tmp = realloc(tags, new_cap * sizeof(char *));
@@ -563,7 +610,14 @@ static int handle_checkpoint_list(SsContext *ctx, SsClientConn *conn, const SsFr
                 cap = new_cap;
                 tags = tmp;
             }
-            tags[count] = strdup(entry->d_name);
+            size_t tag_len = name_len - suffix_len;
+            char *tag = malloc(tag_len + 1);
+            if (!tag) {
+                break;
+            }
+            memcpy(tag, name, tag_len);
+            tag[tag_len] = '\0';
+            tags[count] = tag;
             if (!tags[count]) {
                 break;
             }
@@ -607,9 +661,16 @@ static int validate_ticket(SsContext *ctx, const Nfs__Ticket *ticket, const char
     if (!state) {
         return SS_ERR_NOT_FOUND;
     }
+    pthread_mutex_lock(&state->state_lock);
+    if (state->deleting) {
+        pthread_mutex_unlock(&state->state_lock);
+        return SS_ERR_FILE_LOCKED;
+    }
     if (access(state->metadata_path, F_OK) != 0) {
+        pthread_mutex_unlock(&state->state_lock);
         return SS_ERR_NOT_FOUND;
     }
+    pthread_mutex_unlock(&state->state_lock);
     if (state_out) {
         *state_out = state;
     }

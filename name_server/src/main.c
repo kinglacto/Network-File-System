@@ -77,6 +77,5 @@ int main(int argc, char **argv) {
     ns_persist_ctx_shutdown(&persist);
     ns_state_free(&state);
     ns_logger_close(&logger);
-    ns_logger_clear_file(config.log_path);
     return 0;
 }

@@ -3,7 +3,7 @@
 ## 0) Boot & Deployment Assumptions
 
 * **Single NS** is authoritative for users, file catalog, ACLs, and placements.
-* **Many SS**. Each SS exposes 2 listeners: **SS-Client** (for data ops from Clients/other SS in replication) and **SS-Control** (for NS commands).
+* **Many SS**. Each SS exposes 2 listeners: **SS-Client** (for client data operations) and **SS-Control** (for NS commands).
 * **Many Clients**.
 * **Default ports** (may be overridden via CLI/env):
 
@@ -65,9 +65,8 @@ Opcode space is partitioned:
 | Range           | Direction       | Purpose                                                       |
 | --------------- | --------------- | ------------------------------------------------------------- |
 | `0x0001–0x00FF` | **Client ⇄ NS** | Accounts, catalog, ACLs, tickets, exec                        |
-| `0x0100–0x01FF` | **NS ⇄ SS**     | Registration, control, file lifecycle, metadata, replication  |
+| `0x0100–0x01FF` | **NS ⇄ SS**     | Registration, control, file lifecycle, metadata               |
 | `0x0200–0x02FF` | **Client ⇄ SS** | Read/Write/Stream/Undo/Checkpoints data plane                 |
-| `0x0300–0x03FF` | **SS ⇄ SS**     | Replication (uses SYNC tickets) over the SS-Client port       |
 
 ### 2.1 Assigned opcodes
 
@@ -108,11 +107,6 @@ Opcode space is partitioned:
   * `0x0114` `OP_SS_FILE_UPDATE_NOTIFY`   
   * `0x0115` `OP_SS_FILE_METADATA_REQUEST`
   * `0x0116` `OP_SS_FILE_METADATA_RESP`  
-* **Replication control**
-
-  * `0x0120` `OP_SS_SYNC_REQUEST`          (NS→Replica SS)
-  * `0x0121` `OP_SS_SYNC_RESULT`           (Replica SS→NS)
-
 **Client⇄SS**
 
 * `0x0201` `OP_CLIENT_READ`
@@ -128,11 +122,6 @@ Opcode space is partitioned:
   * `0x0242` `OP_CLIENT_CHECKPOINT_REVERT`
   * `0x0243` `OP_CLIENT_CHECKPOINT_LIST`
 
-**SS⇄SS (replication over SS-Client listener)**
-
-* `0x0301` `OP_SS_SYNC_PULL`  (Replica→Primary: “stream me file by ticket”)
----
-
 ## 3) Authentication & Session Semantics (Client⇄NS)
 
 ### 3.1 Accounts & login (no separate AUTH step)
@@ -144,22 +133,19 @@ Opcode space is partitioned:
   * accept requests until the 30-min window ends; after that, reject new requests,
   * **disconnect after all in-flight correlation IDs complete**, or immediately on `OP_DISCONNECT` / `F_STOP`.
 
-### 3.2 Tickets for data plane & replication
+### 3.2 Tickets for data plane
 
 * NS issues **protobuf `Ticket` structs** (no JWT). Fields (all must be populated; use `0` when a numeric value is unknown):
 
   * `server_addr` / `server_port`: target SS-Client listener for the op (client-facing tickets only).
   * `server_id`: authoritative SS id expected to service the ticket.
   * `file_id`: primary key for the file.
-  * `user_id`: who requested the ticket (0 for NS-internal replication).
+  * `user_id`: who requested the ticket.
   * `version`: file version observed when the ticket was issued (used for optimistic locking; `0` if not known).
-  * `op`: literal operation string ∈ { `READ`, `WRITE`, `STREAM`, `UNDO`, `CHECKPOINT_*`, `SYNC` }.
+  * `op`: literal operation string ∈ { `READ`, `WRITE`, `STREAM`, `UNDO`, `CHECKPOINT_*` }.
   * `expires_unix`: absolute UNIX seconds, NS ensures ≤ 60 s lifetime.
 * Clients send the entire serialized `Ticket` to the SS alongside any op-specific parameters.
 * SS validates `file_id`, `server_id`, `op`, and `expires_unix` against its own `server_id` and wall clock — no crypto.
-* For **SS→SS** sync, the NS hands a `Ticket` with `op=SYNC`, `server_addr` of the **Primary**, and `user_id=0`; the
-  Replica uses it to open SS-Client→Primary and stream data.
-
 ---
 
 ## 4) File Model, Tokenization & Locks (SS-authoritative)
@@ -237,7 +223,7 @@ Transitions:
 ### 7.3 NS ⇄ SS (persistent control)
 
 * SS connects to NS’s SS-Control, sends `OP_SS_REGISTER`, then periodic `OP_SS_HEARTBEAT`.
-* NS may send `CREATE/DELETE/LIST/ FETCH/ METADATA_REQUEST/ SYNC_REQUEST`.
+* NS may send `CREATE/DELETE/LIST/ FETCH/ METADATA_REQUEST`.
 
 ---
 
@@ -390,19 +376,6 @@ message SsFileUpdateNotifyResp { Status status = 1; }
 message SsFileMetadataRequest { uint64 server_id = 1; uint64 file_id = 2; }
 message SsFileMetadataResp { Status status = 1; FileSummary summary = 2; }
 
-// Replication orchestration: NS tells Replica SS to sync from Primary
-message SsSyncRequest {
-  uint64 file_id = 1;
-  uint64 primary_server_id = 2;
-  Ticket sync_ticket = 3;    // op=SYNC, aud=primary SS, grants read
-}
-message SsSyncResult {
-  uint64 file_id = 1;
-  bool success = 2;
-  string note = 3;
-  uint64 new_version = 4;
-  Status status = 5;
-}
 ```
 
 ### 8.4 Client ⇄ SS (data plane; **ticket-driven**)
@@ -449,22 +422,6 @@ message ClientCheckpointRevertResp { Status status = 1; uint64 new_version = 2; 
 message ClientCheckpointListReq { Ticket ticket = 1; }
 message ClientCheckpointListResp { Status status = 1; repeated string tags = 2; }
 ```
-
-### 8.5 SS ⇄ SS (replication over SS-Client)
-
-```protobuf
-// Replica SS uses the sync ticket to pull from Primary SS.
-// The Primary SS treats this exactly like a READ by another "client SS".
-message SsSyncPullReq { Ticket ticket = 1; }
-// First response frame (F_RESP|F_MORE) carries metadata for the file
-message SsSyncPullMeta { FileSummary summary = 1; }
-// Zero or more chunk frames (F_RESP|F_MORE) carry file bytes
-message SsSyncPullChunk { bytes data = 1; }
-// Final response frame (F_RESP) terminates the stream
-message SsSyncPullDone { Status status = 1; uint64 version = 2; }
-```
-
----
 
 ## 9) CLI → Wire Mapping (Client behavior)
 
@@ -555,14 +512,6 @@ Same as READ but opcode `OP_CLIENT_STREAM`; SS sends `ClientStreamWord` every **
    * Handle `OP_SS_HEARTBEAT` with `{free_bytes, files, busy}` for load-balancing.
    * Receive `OP_SS_FILE_UPDATE_NOTIFY` after every write/undo/change and update catalog counts/versions.
    * Serve `OP_SS_FILE_METADATA_REQUEST` to refresh info on demand.
-10. **Replication orchestration**:
-
-* For each replica target: send `OP_SS_SYNC_REQUEST{file_id, primary_server_id, sync_ticket}` (ticket has `op=SYNC` and `aud=primary`).
-* Accept `OP_SS_SYNC_RESULT` upon completion.
-* NS MUST only issue `OP_SS_SYNC_REQUEST` when the Primary SS is healthy (recent heartbeat within the configured miss threshold). Otherwise, queue or retry later.
-
----
-
 ## 11) SS Functional Contract
 
 1. **Persistent store** per `file_id`: UTF-8 text, metadata, and WAL enabling crash recovery & `UNDO`.
@@ -577,14 +526,6 @@ Same as READ but opcode `OP_CLIENT_STREAM`; SS sends `ClientStreamWord` every **
    * **Checkpoints**: create, view (stream), revert, list tags; close.
 5. **Post-change metadata**: immediately send `OP_SS_FILE_UPDATE_NOTIFY` with updated `FileSummary` after **every write/undo/change** (including checkpoint-revert).
 6. **Control from NS**: perform `CREATE/DELETE`, respond to `LIST_FILES`, fulfill `FETCH_FILE`, and serve `FILE_METADATA_REQUEST`.
-7. **Replication (as Replica SS)**:
-
-   * On `OP_SS_SYNC_REQUEST`: use `sync_ticket` to open **SS-Client→Primary** connection and send `OP_SS_SYNC_PULL{ticket}`.
-   * Read full content stream; **overwrite** local file entirely; update metadata/version; send `OP_SS_SYNC_RESULT` to NS (and notify the Primary if policy demands).
-   * Close all sockets on completion.
-
----
-
 ## 12) Storage Semantics (normative)
 
 * **Tokenization**:
@@ -597,19 +538,7 @@ Same as READ but opcode `OP_CLIENT_STREAM`; SS sends `ClientStreamWord` every **
 
 ---
 
-## 13) Replication Workflow (normative)
-0. Precondition: Primary SS is healthy with a recent heartbeat (within configured tolerance). If not, NS defers issuing sync.
-1. **NS** decides to sync `file_id` from **Primary** to **Replica**.
-2. NS issues `SYNC` ticket (equivalent to READ ticket) with `aud=Primary SS`.
-3. NS sends `OP_SS_SYNC_REQUEST{file_id, primary_server_id, sync_ticket}` to **Replica SS**.
-4. Replica opens **new TCP** to **Primary SS-Client**, sends `OP_SS_SYNC_PULL{ticket}`.
-5. Primary responds with one metadata frame `SsSyncPullMeta{summary}` (F_RESP|F_MORE), then zero or more `SsSyncPullChunk{data}` frames (F_RESP|F_MORE), then terminal `SsSyncPullDone{status, version}` (F_RESP).
-6. Replica writes a fresh `original.txt` from chunks, clears `append.txt`, rewrites `.idx`, resets `.journal`, and writes `.metadata` using `summary` fields (including `version`).
-7. Replica replies to NS with `OP_SS_SYNC_RESULT{success, new_version}`; NS updates placement state.
-
----
-
-## 14) Concurrency & Queues (informative but consistent)
+## 13) Concurrency & Queues (informative but consistent)
 
 * Each side uses one **acceptor** thread and **N worker** threads with `epoll`.
 * NS uses your **threshold-doubling** FD assignment across workers.
@@ -618,7 +547,7 @@ Same as READ but opcode `OP_CLIENT_STREAM`; SS sends `ClientStreamWord` every **
 
 ---
 
-## 15) End-to-End Flows (normative)
+## 14) End-to-End Flows (normative)
 
 ### 15.1 READ
 
@@ -695,11 +624,10 @@ Payload is protobuf‐encoded `LoginReq{ username: "alice" }`.
 **Name Server**
 
 * [ ] Enforce unique usernames & filenames; map to `user_id` / `file_id`.
-* [ ] Issue tickets (READ/WRITE/STREAM/UNDO/CHECKPOINT*/SYNC) with claims in §3.2.
+* [ ] Issue tickets (READ/WRITE/STREAM/UNDO/CHECKPOINT*) with claims in §3.2.
 * [ ] Maintain catalog, placements, ACLs; implement `VIEW` flags bitmask.
 * [ ] Orchestrate create/delete; handle SS register/heartbeat (`busy` considered for load balancing).
 * [ ] Receive `OP_SS_FILE_UPDATE_NOTIFY` and serve `FILE_METADATA_REQUEST`.
-* [ ] Orchestrate replication via `OP_SS_SYNC_REQUEST` / track `OP_SS_SYNC_RESULT`.
 * [ ] Provide `EXEC`.
 
 **Storage Server**
@@ -710,6 +638,5 @@ Payload is protobuf‐encoded `LoginReq{ username: "alice" }`.
 * [ ] WAL & version; `UNDO`; checkpoints (create/view/revert/list).
 * [ ] After every change, send `OP_SS_FILE_UPDATE_NOTIFY`.
 * [ ] Serve `FILE_METADATA_REQUEST`, `FETCH_FILE`.
-* [ ] As Replica, perform `SYNC_PULL` from Primary using ticket; overwrite file; send `SYNC_RESULT`.
 
 ---
