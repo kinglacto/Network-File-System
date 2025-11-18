@@ -1,0 +1,3014 @@
+#include "ns_runtime.h"
+
+#include "ns_transport.h"
+#include "nfs.pb-c.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <string.h>
+#include <unistd.h>
+
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define TO_LE16(v) (v)
+#define TO_LE32(v) (v)
+#define FROM_LE16(v) (v)
+#define FROM_LE32(v) (v)
+#else
+#define TO_LE16(v) __builtin_bswap16(v)
+#define TO_LE32(v) __builtin_bswap32(v)
+#define FROM_LE16(v) __builtin_bswap16(v)
+#define FROM_LE32(v) __builtin_bswap32(v)
+#endif
+
+#define NS_MAX_EVENTS 32
+#define NS_CLIENT_WORKERS 4
+#define NS_SS_WORKERS 2
+
+#define NS_SESSION_TIMEOUT_SECONDS (30 * 60)
+
+#define NS_OPCODE_REGISTER 0x0001
+#define NS_OPCODE_LOGIN 0x0002
+#define NS_OPCODE_DISCONNECT 0x0004
+#define NS_OPCODE_VIEW 0x0005
+#define NS_OPCODE_INFO 0x0006
+#define NS_OPCODE_LIST_USERS 0x0007
+#define NS_OPCODE_ADD_ACCESS 0x0008
+#define NS_OPCODE_REM_ACCESS 0x0009
+#define NS_OPCODE_CREATE 0x000A
+#define NS_OPCODE_DELETE 0x000B
+#define NS_OPCODE_EXECUTE 0x000C
+#define NS_OPCODE_READ_TICKET 0x0021
+#define NS_OPCODE_WRITE_TICKET 0x0022
+#define NS_OPCODE_STREAM_TICKET 0x0023
+#define NS_OPCODE_UNDO_TICKET 0x0024
+#define NS_OPCODE_SS_REGISTER 0x0101
+#define NS_OPCODE_SS_HEARTBEAT 0x0102
+#define NS_OPCODE_SS_CREATE 0x0110
+#define NS_OPCODE_SS_DELETE 0x0111
+#define NS_OPCODE_SS_LIST_FILES 0x0112
+#define NS_OPCODE_SS_FETCH_FILE 0x0113
+#define NS_OPCODE_SS_FILE_UPDATE_NOTIFY 0x0114
+#define NS_OPCODE_SS_FILE_METADATA_REQUEST 0x0115
+#define NS_OPCODE_SS_FILE_METADATA_RESP 0x0116
+
+#define NS_ERR_OK 0
+#define NS_ERR_BAD_REQUEST 1001
+#define NS_ERR_VERSION_UNSUPPORTED 1002
+#define NS_ERR_UNAUTHORIZED 1101
+#define NS_ERR_SESSION_EXPIRED 1102
+#define NS_ERR_FORBIDDEN 1103
+#define NS_ERR_NOT_FOUND 1204
+#define NS_ERR_NAME_EXISTS 1205
+#define NS_ERR_FILE_LOCKED 1210
+#define NS_ERR_CONFLICT 1211
+#define NS_ERR_SS_UNAVAILABLE 1301
+#define NS_ERR_STREAM_INTERRUPTED 1302
+#define NS_ERR_EXECUTION_FAILED 1401
+#define NS_ERR_INTERNAL 1500
+#define NS_ERR_NOT_IMPLEMENTED 1900
+
+#define NS_RUNTIME_FROM_CONN(conn) ((conn)->worker->runtime)
+
+typedef enum {
+    NS_CONN_CLIENT = 1,
+    NS_CONN_SS = 2,
+} NsConnType;
+
+typedef enum {
+    NS_WORK_CMD_ADD_CONN = 1,
+    NS_WORK_CMD_SHUTDOWN = 2,
+} NsWorkCmd;
+
+struct NsRuntime;
+
+typedef struct NsSendBuffer {
+    uint8_t *data;
+    size_t len;
+    size_t sent;
+    struct NsSendBuffer *next;
+} NsSendBuffer;
+
+typedef struct NsClientSession {
+    bool logged_in;
+    uint64_t user_id;
+    char username[NS_MAX_USERNAME + 1];
+    uint64_t login_expires;
+    uint64_t login_time;
+} NsClientSession;
+
+typedef struct NsConn {
+    int fd;
+    NsConnType type;
+    struct NsWorker *worker;
+    bool closing;
+    NsFrameReader reader;
+    struct NsConn *prev;
+    struct NsConn *next;
+    NsSendBuffer *send_head;
+    NsSendBuffer *send_tail;
+    union {
+        NsClientSession client;
+        struct {
+            bool registered;
+            uint64_t server_id;
+        } ss;
+    } u;
+    char peer_addr[INET_ADDRSTRLEN];
+    uint16_t peer_port;
+} NsConn;
+
+typedef struct NsWorkItem {
+    NsWorkCmd cmd;
+    NsConn *conn;
+    struct NsWorkItem *next;
+} NsWorkItem;
+
+typedef struct NsWorker {
+    struct NsRuntime *runtime;
+    int epoll_fd;
+    int event_fd;
+    pthread_t thread;
+    pthread_mutex_t queue_mu;
+    NsWorkItem *queue_head;
+    NsWorkItem *queue_tail;
+    bool should_stop;
+    size_t conn_count;
+    NsConn *conn_head;
+    NsConn *conn_tail;
+    int id;
+    NsConnType type;
+} NsWorker;
+
+typedef struct NsWorkerPool {
+    NsWorker *workers;
+    size_t worker_count;
+    size_t next_index;
+    size_t threshold;
+    pthread_mutex_t lb_mu;
+} NsWorkerPool;
+
+typedef struct {
+    char **items;
+    size_t count;
+    size_t cap;
+} NsStringArray;
+
+typedef struct NsServerConnInfo {
+    uint64_t server_id;
+    NsConn *conn;
+    uint64_t last_heartbeat;
+    struct NsServerConnInfo *next;
+} NsServerConnInfo;
+
+typedef struct NsRpcResult {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool done;
+    uint32_t error_code;
+    char message[256];
+    NsFile *file_target;
+    uint64_t target_file_id;
+} NsRpcResult;
+
+typedef struct NsPendingRequest {
+    uint8_t corr_id[16];
+    uint16_t opcode;
+    NsRpcResult *result;
+    struct NsPendingRequest *next;
+} NsPendingRequest;
+
+typedef struct NsExecContext {
+    uint8_t corr_id[16];
+    NsConn *client_conn;
+    uint64_t file_id;
+    uint64_t server_id;
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+    struct NsExecContext *next;
+} NsExecContext;
+
+typedef struct {
+    uint64_t file_id;
+    uint64_t server_id;
+    uint64_t version;
+    char server_addr[NS_MAX_ADDR];
+    uint32_t server_port;
+} NsFilePlacement;
+
+static void ns_generate_corr_id(uint8_t out[16]);
+static int ns_conn_send_message(NsConn *conn, const uint8_t corr_id[16], uint16_t opcode,
+                                uint16_t flags, ProtobufCMessage *message);
+static int ns_handle_client_frame(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload);
+static int ns_handle_ss_frame(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload);
+static int ns_send_client_response(NsConn *conn, const NsFrameHeader *req_hdr, uint16_t opcode,
+                                   ProtobufCMessage *message, const Nfs__Status *status);
+static uint32_t ns_prepare_ticket(NsRuntime *runtime, const char *filename, uint64_t user_id,
+                                  bool need_write, NsFilePlacement *placement,
+                                  char *msg, size_t msg_len);
+static NsServerConnInfo *ns_runtime_get_server_conn(NsRuntime *runtime, uint64_t server_id);
+static uint32_t ns_request_file_metadata(NsRuntime *runtime, const NsFrameHeader *hdr, NsFile *file,
+                                         char *msg, size_t msg_len);
+
+struct NsRuntime {
+    NsConfig *config;
+    NsLogger *logger;
+    NsState *state;
+    NsPersistCtx *persist;
+    pthread_rwlock_t state_lock;
+    int client_listen_fd;
+    int ss_listen_fd;
+    pthread_t acceptor_thread;
+    bool acceptor_running;
+    bool shutting_down;
+    NsWorkerPool client_pool;
+    NsWorkerPool ss_pool;
+    pthread_mutex_t servers_mu;
+    NsServerConnInfo *servers;
+    pthread_mutex_t pending_mu;
+    NsPendingRequest *pending_head;
+    pthread_mutex_t exec_mu;
+    NsExecContext *exec_head;
+};
+
+static void ns_status_ok(Nfs__Status *status) {
+    nfs__status__init(status);
+    status->error_code = NS_ERR_OK;
+    status->error_message = NULL;
+}
+
+static void ns_status_set(Nfs__Status *status, char *buf, size_t buf_len,
+                          uint32_t code, const char *fmt, ...) {
+    nfs__status__init(status);
+    status->error_code = code;
+    if (!fmt || !buf || buf_len == 0) {
+        status->error_message = NULL;
+        return;
+    }
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, buf_len, fmt, args);
+    va_end(args);
+    status->error_message = buf;
+}
+
+static uint32_t ns_client_check_session(NsConn *conn, char *msg, size_t msg_len) {
+    if (!conn->u.client.logged_in) {
+        if (msg && msg_len) {
+            snprintf(msg, msg_len, "Login required");
+        }
+        return NS_ERR_UNAUTHORIZED;
+    }
+    uint64_t now = ns_now_seconds();
+    if (conn->u.client.login_expires && now > conn->u.client.login_expires) {
+        conn->u.client.logged_in = false;
+        if (msg && msg_len) {
+            snprintf(msg, msg_len, "Session expired");
+        }
+        return NS_ERR_SESSION_EXPIRED;
+    }
+    return NS_ERR_OK;
+}
+
+static bool ns_validate_username(const char *username) {
+    if (!username) {
+        return false;
+    }
+    size_t len = strlen(username);
+    return len > 0 && len <= NS_MAX_USERNAME;
+}
+
+static bool ns_validate_filename(const char *filename) {
+    if (!filename) {
+        return false;
+    }
+    size_t len = strlen(filename);
+    return len > 0 && len <= NS_MAX_FILENAME;
+}
+
+static void ns_string_array_free(NsStringArray *arr) {
+    if (!arr) {
+        return;
+    }
+    free(arr->items);
+    arr->items = NULL;
+    arr->count = arr->cap = 0;
+}
+
+static bool ns_string_array_push(NsStringArray *arr, const char *value) {
+    if (!arr) {
+        return false;
+    }
+    if (arr->count == arr->cap) {
+        size_t new_cap = arr->cap ? arr->cap * 2 : 8;
+        char **items = realloc(arr->items, new_cap * sizeof(char *));
+        if (!items) {
+            return false;
+        }
+        arr->items = items;
+        arr->cap = new_cap;
+    }
+    arr->items[arr->count++] = (char *)value;
+    return true;
+}
+
+static void ns_corr_to_string(const uint8_t corr_id[16], char out[37]) {
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 16; ++i) {
+        out[i * 2] = hex[(corr_id[i] >> 4) & 0xF];
+        out[i * 2 + 1] = hex[corr_id[i] & 0xF];
+    }
+    out[32] = '\0';
+}
+
+static void ns_rpc_result_init(NsRpcResult *res) {
+    pthread_mutex_init(&res->mu, NULL);
+    pthread_cond_init(&res->cv, NULL);
+    res->done = false;
+    res->error_code = NS_ERR_INTERNAL;
+    res->message[0] = '\0';
+    res->file_target = NULL;
+    res->target_file_id = 0;
+}
+
+static void ns_rpc_result_destroy(NsRpcResult *res) {
+    pthread_cond_destroy(&res->cv);
+    pthread_mutex_destroy(&res->mu);
+}
+
+static uint32_t ns_rpc_result_wait(NsRpcResult *res, uint64_t timeout_ms, char *msg, size_t msg_len) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += timeout_ms / 1000;
+    ts.tv_nsec += (timeout_ms % 1000) * 1000000ULL;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&res->mu);
+    while (!res->done) {
+        if (pthread_cond_timedwait(&res->cv, &res->mu, &ts) == ETIMEDOUT) {
+            break;
+        }
+    }
+    bool completed = res->done;
+    uint32_t code = completed ? res->error_code : NS_ERR_SS_UNAVAILABLE;
+    if (msg && msg_len > 0) {
+        snprintf(msg, msg_len, "%s", completed ? res->message : "Timeout waiting for storage server");
+    }
+    pthread_mutex_unlock(&res->mu);
+    return code;
+}
+
+static void ns_rpc_result_complete(NsRpcResult *res, uint32_t code, const char *message) {
+    pthread_mutex_lock(&res->mu);
+    res->done = true;
+    res->error_code = code;
+    if (message) {
+        snprintf(res->message, sizeof(res->message), "%s", message);
+    } else {
+        res->message[0] = '\0';
+    }
+    pthread_cond_broadcast(&res->cv);
+    pthread_mutex_unlock(&res->mu);
+}
+
+static NsPendingRequest *ns_pending_register(NsRuntime *runtime, uint16_t opcode,
+                                             NsRpcResult *result, const uint8_t corr_id[16]) {
+    NsPendingRequest *pending = calloc(1, sizeof(*pending));
+    if (!pending) {
+        return NULL;
+    }
+    memcpy(pending->corr_id, corr_id, 16);
+    pending->opcode = opcode;
+    pending->result = result;
+    pthread_mutex_lock(&runtime->pending_mu);
+    pending->next = runtime->pending_head;
+    runtime->pending_head = pending;
+    pthread_mutex_unlock(&runtime->pending_mu);
+    return pending;
+}
+
+static NsPendingRequest *ns_pending_remove_locked(NsRuntime *runtime, const uint8_t corr_id[16]) {
+    NsPendingRequest *prev = NULL;
+    NsPendingRequest *cur = runtime->pending_head;
+    while (cur) {
+        if (memcmp(cur->corr_id, corr_id, 16) == 0) {
+            if (prev) {
+                prev->next = cur->next;
+            } else {
+                runtime->pending_head = cur->next;
+            }
+            return cur;
+        }
+        prev = cur;
+        cur = cur->next;
+    }
+    return NULL;
+}
+
+static NsPendingRequest *ns_pending_remove(NsRuntime *runtime, const uint8_t corr_id[16]) {
+    pthread_mutex_lock(&runtime->pending_mu);
+    NsPendingRequest *node = ns_pending_remove_locked(runtime, corr_id);
+    pthread_mutex_unlock(&runtime->pending_mu);
+    return node;
+}
+
+static void ns_generate_corr_id(uint8_t out[16]) {
+    static pthread_mutex_t corr_mu = PTHREAD_MUTEX_INITIALIZER;
+    static uint64_t counter = 0;
+    uint64_t now = ns_now_seconds();
+    pthread_mutex_lock(&corr_mu);
+    uint64_t val = ++counter;
+    pthread_mutex_unlock(&corr_mu);
+    memcpy(out, &now, sizeof(now));
+    memcpy(out + sizeof(now), &val, sizeof(val));
+}
+
+static void ns_pending_complete(NsRuntime *runtime, const NsFrameHeader *hdr, uint32_t status_code,
+                                const char *message) {
+    if (!hdr) {
+        return;
+    }
+    pthread_mutex_lock(&runtime->pending_mu);
+    NsPendingRequest *node = ns_pending_remove_locked(runtime, hdr->corr_id);
+    pthread_mutex_unlock(&runtime->pending_mu);
+    if (node && node->result) {
+        ns_rpc_result_complete(node->result, status_code, message);
+        free(node);
+    } else if (node) {
+        free(node);
+    }
+}
+
+static NsExecContext *ns_exec_ctx_create(NsRuntime *runtime, NsConn *client_conn,
+                                         const uint8_t corr_id[16]) {
+    NsExecContext *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx) {
+        return NULL;
+    }
+    memcpy(ctx->corr_id, corr_id, 16);
+    ctx->client_conn = client_conn;
+    pthread_mutex_lock(&runtime->exec_mu);
+    ctx->next = runtime->exec_head;
+    runtime->exec_head = ctx;
+    pthread_mutex_unlock(&runtime->exec_mu);
+    return ctx;
+}
+
+static NsExecContext *ns_exec_ctx_pop(NsRuntime *runtime, const uint8_t corr_id[16]) {
+    pthread_mutex_lock(&runtime->exec_mu);
+    NsExecContext *prev = NULL;
+    NsExecContext *ctx = runtime->exec_head;
+    while (ctx) {
+        if (memcmp(ctx->corr_id, corr_id, 16) == 0) {
+            if (prev) {
+                prev->next = ctx->next;
+            } else {
+                runtime->exec_head = ctx->next;
+            }
+            pthread_mutex_unlock(&runtime->exec_mu);
+            return ctx;
+        }
+        prev = ctx;
+        ctx = ctx->next;
+    }
+    pthread_mutex_unlock(&runtime->exec_mu);
+    return NULL;
+}
+
+static int ns_exec_ctx_append(NsRuntime *runtime, const uint8_t corr_id[16],
+                              const uint8_t *data, size_t len) {
+    int rc = -1;
+    pthread_mutex_lock(&runtime->exec_mu);
+    NsExecContext *ctx = runtime->exec_head;
+    while (ctx) {
+        if (memcmp(ctx->corr_id, corr_id, 16) == 0) {
+            size_t needed = ctx->len + len;
+            if (needed > ctx->cap) {
+                size_t new_cap = ctx->cap ? ctx->cap : 4096;
+                while (new_cap < needed) {
+                    new_cap *= 2;
+                }
+                uint8_t *new_data = realloc(ctx->data, new_cap);
+                if (!new_data) {
+                    pthread_mutex_unlock(&runtime->exec_mu);
+                    return -1;
+                }
+                ctx->data = new_data;
+                ctx->cap = new_cap;
+            }
+            memcpy(ctx->data + ctx->len, data, len);
+            ctx->len += len;
+            rc = 0;
+            break;
+        }
+        ctx = ctx->next;
+    }
+    pthread_mutex_unlock(&runtime->exec_mu);
+    return rc;
+}
+
+static void ns_exec_cancel_for_conn(NsRuntime *runtime, NsConn *conn) {
+    pthread_mutex_lock(&runtime->exec_mu);
+    NsExecContext *ctx = runtime->exec_head;
+    while (ctx) {
+        if (ctx->client_conn == conn) {
+            ctx->client_conn = NULL;
+        }
+        ctx = ctx->next;
+    }
+    pthread_mutex_unlock(&runtime->exec_mu);
+}
+
+static void ns_exec_ctx_free(NsExecContext *ctx) {
+    if (!ctx) {
+        return;
+    }
+    free(ctx->data);
+    free(ctx);
+}
+
+static void ns_apply_summary_to_file(NsFile *file, const Nfs__FileSummary *summary) {
+    if (!file || !summary) {
+        return;
+    }
+    file->summary.size_bytes = summary->size_bytes;
+    file->summary.word_count = summary->word_count;
+    file->summary.char_count = summary->char_count;
+    file->summary.created_unix = summary->created_unix;
+    file->summary.updated_unix = summary->updated_unix;
+    file->summary.last_access_unix = summary->last_access_unix;
+    file->summary.version = summary->version;
+}
+
+static uint32_t ns_lookup_file_placement(NsRuntime *runtime, const char *filename,
+                                         uint64_t user_id, bool need_write,
+                                         NsFilePlacement *placement, char *msg, size_t msg_len) {
+    pthread_rwlock_rdlock(&runtime->state_lock);
+    NsFile *file = ns_state_get_file_by_name(runtime->state, filename);
+    if (!file) {
+        pthread_rwlock_unlock(&runtime->state_lock);
+        if (msg && msg_len) {
+            snprintf(msg, msg_len, "File not found");
+        }
+        return NS_ERR_NOT_FOUND;
+    }
+    bool allowed = need_write ? ns_state_user_can_write(runtime->state, file->file_id, user_id)
+                              : ns_state_user_can_read(runtime->state, file->file_id, user_id);
+    if (!allowed) {
+        pthread_rwlock_unlock(&runtime->state_lock);
+        if (msg && msg_len) {
+            snprintf(msg, msg_len, "Access denied");
+        }
+        return NS_ERR_FORBIDDEN;
+    }
+    NsServer *server = ns_state_get_server_by_id(runtime->state, file->primary_server_id);
+    if (!server || !server->ss_client_addr) {
+        pthread_rwlock_unlock(&runtime->state_lock);
+        if (msg && msg_len) {
+            snprintf(msg, msg_len, "File server unavailable");
+        }
+        return NS_ERR_SS_UNAVAILABLE;
+    }
+    if (placement) {
+        placement->file_id = file->file_id;
+        placement->server_id = server->server_id;
+        placement->version = file->summary.version;
+        snprintf(placement->server_addr, sizeof(placement->server_addr), "%s", server->ss_client_addr);
+        placement->server_port = server->ss_client_port;
+    }
+    pthread_rwlock_unlock(&runtime->state_lock);
+    return NS_ERR_OK;
+}
+
+static void ns_send_ticket(NsConn *conn, const NsFrameHeader *hdr, uint16_t opcode,
+                           const NsFilePlacement *placement, uint64_t user_id,
+                           const char *operation) {
+    Nfs__TicketResp resp = NFS__TICKET_RESP__INIT;
+    Nfs__Status status;
+    ns_status_ok(&status);
+    resp.status = &status;
+    Nfs__Ticket ticket = NFS__TICKET__INIT;
+    ticket.server_addr = (char *)placement->server_addr;
+    ticket.server_port = placement->server_port;
+    ticket.file_id = placement->file_id;
+    ticket.user_id = user_id;
+    ticket.server_id = placement->server_id;
+    ticket.version = placement->version;
+    ticket.expires_unix = ns_now_seconds() + 60;
+    ticket.operation = (char *)operation;
+    resp.ticket = &ticket;
+    ns_send_client_response(conn, hdr, opcode, (ProtobufCMessage *)&resp, &status);
+}
+
+static void ns_handle_read_ticket(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    Nfs__TicketResp resp = NFS__TICKET_RESP__INIT;
+    Nfs__Status status;
+    char status_msg[256];
+    resp.status = &status;
+    uint32_t err = ns_client_check_session(conn, status_msg, sizeof(status_msg));
+    if (err != NS_ERR_OK) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), err, "%s", status_msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_READ_TICKET, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    if (!payload || hdr->payload_len == 0) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Missing payload");
+        ns_send_client_response(conn, hdr, NS_OPCODE_READ_TICKET, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    Nfs__ReadTicketReq *req = nfs__read_ticket_req__unpack(NULL, hdr->payload_len, payload);
+    if (!req || !ns_validate_filename(req->filename)) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Invalid filename");
+        ns_send_client_response(conn, hdr, NS_OPCODE_READ_TICKET, (ProtobufCMessage *)&resp, &status);
+        if (req) {
+            nfs__read_ticket_req__free_unpacked(req, NULL);
+        }
+        return;
+    }
+    NsFilePlacement placement;
+    uint32_t code = ns_prepare_ticket(runtime, req->filename, conn->u.client.user_id, false, &placement,
+                                      status_msg, sizeof(status_msg));
+    if (code != NS_ERR_OK) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), code, status_msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_READ_TICKET, (ProtobufCMessage *)&resp, &status);
+        nfs__read_ticket_req__free_unpacked(req, NULL);
+        return;
+    }
+    ns_send_ticket(conn, hdr, NS_OPCODE_READ_TICKET, &placement, conn->u.client.user_id, "READ");
+    nfs__read_ticket_req__free_unpacked(req, NULL);
+}
+
+static void ns_handle_stream_ticket(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    Nfs__TicketResp resp = NFS__TICKET_RESP__INIT;
+    Nfs__Status status;
+    char status_msg[256];
+    resp.status = &status;
+    uint32_t err = ns_client_check_session(conn, status_msg, sizeof(status_msg));
+    if (err != NS_ERR_OK) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), err, "%s", status_msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_STREAM_TICKET, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    if (!payload || hdr->payload_len == 0) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Missing payload");
+        ns_send_client_response(conn, hdr, NS_OPCODE_STREAM_TICKET, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    Nfs__StreamTicketReq *req = nfs__stream_ticket_req__unpack(NULL, hdr->payload_len, payload);
+    if (!req || !ns_validate_filename(req->filename)) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Invalid filename");
+        ns_send_client_response(conn, hdr, NS_OPCODE_STREAM_TICKET, (ProtobufCMessage *)&resp, &status);
+        if (req) {
+            nfs__stream_ticket_req__free_unpacked(req, NULL);
+        }
+        return;
+    }
+    NsFilePlacement placement;
+    uint32_t code = ns_prepare_ticket(runtime, req->filename, conn->u.client.user_id, false, &placement,
+                                      status_msg, sizeof(status_msg));
+    if (code != NS_ERR_OK) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), code, status_msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_STREAM_TICKET, (ProtobufCMessage *)&resp, &status);
+        nfs__stream_ticket_req__free_unpacked(req, NULL);
+        return;
+    }
+    ns_send_ticket(conn, hdr, NS_OPCODE_STREAM_TICKET, &placement, conn->u.client.user_id, "STREAM");
+    nfs__stream_ticket_req__free_unpacked(req, NULL);
+}
+
+static void ns_handle_undo_ticket(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    Nfs__TicketResp resp = NFS__TICKET_RESP__INIT;
+    Nfs__Status status;
+    char status_msg[256];
+    resp.status = &status;
+    uint32_t err = ns_client_check_session(conn, status_msg, sizeof(status_msg));
+    if (err != NS_ERR_OK) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), err, "%s", status_msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_UNDO_TICKET, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    if (!payload || hdr->payload_len == 0) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Missing payload");
+        ns_send_client_response(conn, hdr, NS_OPCODE_UNDO_TICKET, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    Nfs__UndoTicketReq *req = nfs__undo_ticket_req__unpack(NULL, hdr->payload_len, payload);
+    if (!req || !ns_validate_filename(req->filename)) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Invalid filename");
+        ns_send_client_response(conn, hdr, NS_OPCODE_UNDO_TICKET, (ProtobufCMessage *)&resp, &status);
+        if (req) {
+            nfs__undo_ticket_req__free_unpacked(req, NULL);
+        }
+        return;
+    }
+    NsFilePlacement placement;
+    uint32_t code = ns_prepare_ticket(runtime, req->filename, conn->u.client.user_id, true, &placement,
+                                      status_msg, sizeof(status_msg));
+    if (code != NS_ERR_OK) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), code, status_msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_UNDO_TICKET, (ProtobufCMessage *)&resp, &status);
+        nfs__undo_ticket_req__free_unpacked(req, NULL);
+        return;
+    }
+    ns_send_ticket(conn, hdr, NS_OPCODE_UNDO_TICKET, &placement, conn->u.client.user_id, "UNDO");
+    nfs__undo_ticket_req__free_unpacked(req, NULL);
+}
+
+static void ns_handle_write_ticket(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    Nfs__TicketResp resp = NFS__TICKET_RESP__INIT;
+    Nfs__Status status;
+    char status_msg[256];
+    resp.status = &status;
+    uint32_t err = ns_client_check_session(conn, status_msg, sizeof(status_msg));
+    if (err != NS_ERR_OK) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), err, "%s", status_msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_WRITE_TICKET, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    if (!payload || hdr->payload_len == 0) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Missing payload");
+        ns_send_client_response(conn, hdr, NS_OPCODE_WRITE_TICKET, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    Nfs__WriteTicketReq *req = nfs__write_ticket_req__unpack(NULL, hdr->payload_len, payload);
+    if (!req || !ns_validate_filename(req->filename)) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Invalid filename");
+        ns_send_client_response(conn, hdr, NS_OPCODE_WRITE_TICKET, (ProtobufCMessage *)&resp, &status);
+        if (req) {
+            nfs__write_ticket_req__free_unpacked(req, NULL);
+        }
+        return;
+    }
+    NsFilePlacement placement;
+    uint32_t code = ns_prepare_ticket(runtime, req->filename, conn->u.client.user_id, true, &placement,
+                                      status_msg, sizeof(status_msg));
+    if (code != NS_ERR_OK) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), code, status_msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_WRITE_TICKET, (ProtobufCMessage *)&resp, &status);
+        nfs__write_ticket_req__free_unpacked(req, NULL);
+        return;
+    }
+    ns_send_ticket(conn, hdr, NS_OPCODE_WRITE_TICKET, &placement, conn->u.client.user_id, "WRITE");
+    nfs__write_ticket_req__free_unpacked(req, NULL);
+}
+
+static uint32_t ns_prepare_ticket(NsRuntime *runtime, const char *filename, uint64_t user_id,
+                                  bool need_write, NsFilePlacement *placement,
+                                  char *msg, size_t msg_len) {
+    uint32_t code = ns_lookup_file_placement(runtime, filename, user_id, need_write, placement, msg, msg_len);
+    if (code != NS_ERR_OK) {
+        return code;
+    }
+    NsServerConnInfo *info = ns_runtime_get_server_conn(runtime, placement->server_id);
+    if (!info || !info->conn) {
+        if (msg && msg_len) {
+            snprintf(msg, msg_len, "Storage server offline");
+        }
+        return NS_ERR_SS_UNAVAILABLE;
+    }
+    return NS_ERR_OK;
+}
+
+static uint32_t ns_request_file_metadata(NsRuntime *runtime, const NsFrameHeader *hdr, NsFile *file,
+                                         char *msg, size_t msg_len) {
+    if (!file) {
+        if (msg && msg_len) {
+            snprintf(msg, msg_len, "Invalid file");
+        }
+        return NS_ERR_BAD_REQUEST;
+    }
+    NsServerConnInfo *server = ns_runtime_get_server_conn(runtime, file->primary_server_id);
+    if (!server || !server->conn) {
+        if (msg && msg_len) {
+            snprintf(msg, msg_len, "Storage server offline");
+        }
+        return NS_ERR_SS_UNAVAILABLE;
+    }
+    Nfs__SsFileMetadataRequest req = NFS__SS_FILE_METADATA_REQUEST__INIT;
+    req.server_id = server->server_id;
+    req.file_id = file->file_id;
+    NsRpcResult rpc;
+    ns_rpc_result_init(&rpc);
+    rpc.file_target = file;
+    rpc.target_file_id = file->file_id;
+    NsPendingRequest *node =
+        ns_pending_register(runtime, NS_OPCODE_SS_FILE_METADATA_REQUEST, &rpc, hdr->corr_id);
+    if (!node) {
+        ns_rpc_result_destroy(&rpc);
+        if (msg && msg_len) {
+            snprintf(msg, msg_len, "Internal error");
+        }
+        return NS_ERR_INTERNAL;
+    }
+    if (ns_conn_send_message(server->conn, hdr->corr_id, NS_OPCODE_SS_FILE_METADATA_REQUEST, NS_FLAG_REQ,
+                             (ProtobufCMessage *)&req) != 0) {
+        NsPendingRequest *removed = ns_pending_remove(runtime, hdr->corr_id);
+        if (removed) {
+            free(removed);
+        }
+        ns_rpc_result_destroy(&rpc);
+        if (msg && msg_len) {
+            snprintf(msg, msg_len, "Failed to reach storage server");
+        }
+        return NS_ERR_SS_UNAVAILABLE;
+    }
+    uint32_t code = ns_rpc_result_wait(&rpc, 5000, msg, msg_len);
+    ns_rpc_result_destroy(&rpc);
+    if (code != NS_ERR_OK) {
+        NsPendingRequest *removed = ns_pending_remove(runtime, hdr->corr_id);
+        if (removed) {
+            free(removed);
+        }
+    }
+    return code;
+}
+
+static int ns_buffer_append(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *chunk, size_t chunk_len) {
+    if (chunk_len == 0) {
+        return 0;
+    }
+    size_t needed = *len + chunk_len;
+    if (needed > *cap) {
+        size_t new_cap = *cap ? *cap : 4096;
+        while (new_cap < needed) {
+            new_cap *= 2;
+        }
+        uint8_t *new_buf = realloc(*buf, new_cap);
+        if (!new_buf) {
+            return -1;
+        }
+        *buf = new_buf;
+        *cap = new_cap;
+    }
+    memcpy(*buf + *len, chunk, chunk_len);
+    *len += chunk_len;
+    return 0;
+}
+
+static int ns_capture_pipes(int out_fd, int err_fd, uint8_t **stdout_buf, size_t *stdout_len,
+                            uint8_t **stderr_buf, size_t *stderr_len) {
+    size_t stdout_cap = 0, stderr_cap = 0;
+    *stdout_buf = NULL;
+    *stderr_buf = NULL;
+    *stdout_len = 0;
+    *stderr_len = 0;
+    int flags = fcntl(out_fd, F_GETFL, 0);
+    fcntl(out_fd, F_SETFL, flags | O_NONBLOCK);
+    flags = fcntl(err_fd, F_GETFL, 0);
+    fcntl(err_fd, F_SETFL, flags | O_NONBLOCK);
+    bool out_open = true;
+    bool err_open = true;
+    while (out_open || err_open) {
+        struct pollfd pfds[2];
+        nfds_t nfds = 0;
+        if (out_open) {
+            pfds[nfds].fd = out_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (err_open) {
+            pfds[nfds].fd = err_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        int rc = poll(pfds, nfds, 500);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (out_open) {
+                close(out_fd);
+            }
+            if (err_open) {
+                close(err_fd);
+            }
+            return -1;
+        }
+        if (rc == 0) {
+            continue;
+        }
+        nfds_t idx = 0;
+        if (out_open) {
+            if (pfds[idx].revents & (POLLIN | POLLHUP)) {
+                while (true) {
+                    uint8_t buf[4096];
+                    ssize_t n = read(out_fd, buf, sizeof(buf));
+                    if (n > 0) {
+                        if (ns_buffer_append(stdout_buf, stdout_len, &stdout_cap, buf, (size_t)n) != 0) {
+                            return -1;
+                        }
+                    } else if (n == 0) {
+                        out_open = false;
+                        close(out_fd);
+                        break;
+                    } else {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                            break;
+                        }
+                        if (out_open) {
+                            close(out_fd);
+                        }
+                        if (err_open) {
+                            close(err_fd);
+                        }
+                        return -1;
+                    }
+                }
+            }
+            idx++;
+        }
+        if (err_open) {
+            if (pfds[idx].revents & (POLLIN | POLLHUP)) {
+                while (true) {
+                    uint8_t buf[4096];
+                    ssize_t n = read(err_fd, buf, sizeof(buf));
+                    if (n > 0) {
+                        if (ns_buffer_append(stderr_buf, stderr_len, &stderr_cap, buf, (size_t)n) != 0) {
+                            return -1;
+                        }
+                    } else if (n == 0) {
+                        err_open = false;
+                        close(err_fd);
+                        break;
+                    } else {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                            break;
+                        }
+                        if (out_open) {
+                            close(out_fd);
+                        }
+                        if (err_open) {
+                            close(err_fd);
+                        }
+                        return -1;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int ns_run_exec_script(NsRuntime *runtime, const uint8_t *data, size_t len,
+                              uint8_t **stdout_buf, size_t *stdout_len,
+                              uint8_t **stderr_buf, size_t *stderr_len,
+                              int *exit_code, char *err, size_t err_len) {
+    char tmpl[PATH_MAX];
+    int tmpl_len = snprintf(tmpl, sizeof(tmpl), "%s/execXXXXXX", runtime->config->tmp_dir);
+    if (tmpl_len < 0 || (size_t)tmpl_len >= sizeof(tmpl)) {
+        if (err && err_len) {
+            snprintf(err, err_len, "exec tmp path too long");
+        }
+        return -1;
+    }
+    int fd = mkstemp(tmpl);
+    if (fd < 0) {
+        if (err && err_len) {
+            snprintf(err, err_len, "mkstemp failed: %s", strerror(errno));
+        }
+        return -1;
+    }
+    if (len > 0 && write(fd, data, len) != (ssize_t)len) {
+        if (err && err_len) {
+            snprintf(err, err_len, "write failed: %s", strerror(errno));
+        }
+        close(fd);
+        unlink(tmpl);
+        return -1;
+    }
+    close(fd);
+    int out_pipe[2];
+    int err_pipe[2];
+    if (pipe(out_pipe) != 0) {
+        if (err && err_len) {
+            snprintf(err, err_len, "pipe failed: %s", strerror(errno));
+        }
+        unlink(tmpl);
+        return -1;
+    }
+    if (pipe(err_pipe) != 0) {
+        if (err && err_len) {
+            snprintf(err, err_len, "pipe failed: %s", strerror(errno));
+        }
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        unlink(tmpl);
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (err && err_len) {
+            snprintf(err, err_len, "fork failed: %s", strerror(errno));
+        }
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        unlink(tmpl);
+        return -1;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            close(devnull);
+        }
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(err_pipe[1], STDERR_FILENO);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        execl("/bin/sh", "sh", tmpl, (char *)NULL);
+        _exit(127);
+    }
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    int capture_rc = ns_capture_pipes(out_pipe[0], err_pipe[0], stdout_buf, stdout_len, stderr_buf, stderr_len);
+    if (capture_rc != 0) {
+        if (err && err_len) {
+            snprintf(err, err_len, "Failed to capture output");
+        }
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        unlink(tmpl);
+        return -1;
+    }
+    int status_val = 0;
+    if (waitpid(pid, &status_val, 0) < 0) {
+        if (err && err_len) {
+            snprintf(err, err_len, "waitpid failed: %s", strerror(errno));
+        }
+        unlink(tmpl);
+        return -1;
+    }
+    if (exit_code) {
+        if (WIFEXITED(status_val)) {
+            *exit_code = WEXITSTATUS(status_val);
+        } else if (WIFSIGNALED(status_val)) {
+            *exit_code = 128 + WTERMSIG(status_val);
+        } else {
+            *exit_code = -1;
+        }
+    }
+    unlink(tmpl);
+    return 0;
+}
+
+static NsServerConnInfo *ns_runtime_find_server(NsRuntime *runtime, uint64_t server_id) {
+    NsServerConnInfo *node = runtime->servers;
+    while (node) {
+        if (node->server_id == server_id) {
+            return node;
+        }
+        node = node->next;
+    }
+    return NULL;
+}
+
+static void ns_runtime_add_server_conn(NsRuntime *runtime, uint64_t server_id, NsConn *conn) {
+    pthread_mutex_lock(&runtime->servers_mu);
+    NsServerConnInfo *node = ns_runtime_find_server(runtime, server_id);
+    if (!node) {
+        node = calloc(1, sizeof(*node));
+        if (node) {
+            node->server_id = server_id;
+            node->next = runtime->servers;
+            runtime->servers = node;
+        }
+    }
+    if (node) {
+        node->conn = conn;
+        node->last_heartbeat = ns_now_seconds();
+    }
+    pthread_mutex_unlock(&runtime->servers_mu);
+}
+
+static void ns_runtime_remove_server_conn(NsRuntime *runtime, uint64_t server_id, NsConn *conn) {
+    pthread_mutex_lock(&runtime->servers_mu);
+    NsServerConnInfo *node = runtime->servers;
+    while (node) {
+        if (node->server_id == server_id && node->conn == conn) {
+            node->conn = NULL;
+            break;
+        }
+        node = node->next;
+    }
+    pthread_mutex_unlock(&runtime->servers_mu);
+}
+
+static NsServerConnInfo *ns_runtime_pick_server(NsRuntime *runtime) {
+    pthread_mutex_lock(&runtime->servers_mu);
+    NsServerConnInfo *node = runtime->servers;
+    while (node && !node->conn) {
+        node = node->next;
+    }
+    pthread_mutex_unlock(&runtime->servers_mu);
+    return node;
+}
+
+static NsServerConnInfo *ns_runtime_get_server_conn(NsRuntime *runtime, uint64_t server_id) {
+    pthread_mutex_lock(&runtime->servers_mu);
+    NsServerConnInfo *node = ns_runtime_find_server(runtime, server_id);
+    pthread_mutex_unlock(&runtime->servers_mu);
+    return node;
+}
+
+static void ns_request_ss_list_files(NsRuntime *runtime, NsConn *conn, uint64_t server_id) {
+    (void)runtime;
+    uint8_t corr[16];
+    ns_generate_corr_id(corr);
+    Nfs__SsListFilesReq req = NFS__SS_LIST_FILES_REQ__INIT;
+    req.server_id = server_id;
+    ns_conn_send_message(conn, corr, NS_OPCODE_SS_LIST_FILES, NS_FLAG_REQ, (ProtobufCMessage *)&req);
+}
+
+static void ns_conn_destroy(NsConn *conn) {
+    if (!conn) {
+        return;
+    }
+    NsSendBuffer *buf = conn->send_head;
+    while (buf) {
+        NsSendBuffer *next = buf->next;
+        free(buf->data);
+        free(buf);
+        buf = next;
+    }
+    if (conn->fd >= 0) {
+        close(conn->fd);
+        conn->fd = -1;
+    }
+    ns_frame_reader_reset(&conn->reader);
+    free(conn);
+}
+
+static uint32_t ns_conn_event_mask(NsConn *conn) {
+    uint32_t events = EPOLLIN | EPOLLRDHUP;
+    if (conn->send_head) {
+        events |= EPOLLOUT;
+    }
+    return events;
+}
+
+static void ns_conn_update_events(NsConn *conn) {
+    if (!conn || !conn->worker) {
+        return;
+    }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = ns_conn_event_mask(conn);
+    ev.data.ptr = conn;
+    if (epoll_ctl(conn->worker->epoll_fd, EPOLL_CTL_MOD, conn->fd, &ev) != 0) {
+        NS_LOG_ERROR(conn->worker->runtime->logger, "epoll_ctl mod failed: %s", strerror(errno));
+    }
+}
+
+static int ns_conn_flush_send(NsConn *conn) {
+    while (conn->send_head) {
+        NsSendBuffer *buf = conn->send_head;
+        while (buf->sent < buf->len) {
+            ssize_t n = write(conn->fd, buf->data + buf->sent, buf->len - buf->sent);
+            if (n > 0) {
+                buf->sent += (size_t)n;
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                ns_conn_update_events(conn);
+                return 0;
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                return -1;
+            }
+        }
+        conn->send_head = buf->next;
+        if (!conn->send_head) {
+            conn->send_tail = NULL;
+        }
+        free(buf->data);
+        free(buf);
+    }
+    ns_conn_update_events(conn);
+    return 0;
+}
+
+static int ns_conn_queue_bytes(NsConn *conn, uint8_t *data, size_t len) {
+    NsSendBuffer *buf = calloc(1, sizeof(*buf));
+    if (!buf) {
+        free(data);
+        return -1;
+    }
+    buf->data = data;
+    buf->len = len;
+    if (!conn->send_head) {
+        conn->send_head = conn->send_tail = buf;
+    } else {
+        conn->send_tail->next = buf;
+        conn->send_tail = buf;
+    }
+    return ns_conn_flush_send(conn);
+}
+
+static int ns_conn_send_message(NsConn *conn, const uint8_t corr_id[16], uint16_t opcode,
+                                uint16_t flags, ProtobufCMessage *message) {
+    size_t payload_len = message ? protobuf_c_message_get_packed_size(message) : 0;
+    size_t total_len = NS_FRAME_HEADER_LEN + payload_len;
+    uint8_t *buf = malloc(total_len);
+    if (!buf) {
+        return -1;
+    }
+    buf[0] = 'N';
+    buf[1] = 'F';
+    buf[2] = 'S';
+    buf[3] = '1';
+    buf[4] = 1;
+    buf[5] = NS_FRAME_HEADER_LEN;
+    uint16_t opcode_le = TO_LE16(opcode);
+    uint16_t flags_le = TO_LE16(flags);
+    memcpy(buf + 6, &opcode_le, sizeof(opcode_le));
+    memcpy(buf + 8, &flags_le, sizeof(flags_le));
+    if (corr_id) {
+        memcpy(buf + 10, corr_id, 16);
+    } else {
+        memset(buf + 10, 0, 16);
+    }
+    uint32_t payload_le = TO_LE32((uint32_t)payload_len);
+    memcpy(buf + 26, &payload_le, sizeof(payload_le));
+    if (payload_len > 0 && message) {
+        protobuf_c_message_pack(message, buf + NS_FRAME_HEADER_LEN);
+    }
+    char corr_buf[37];
+    ns_corr_to_string(corr_id ? corr_id : (uint8_t[16]){0}, corr_buf);
+    NS_LOG_INFO(conn->worker->runtime->logger,
+                "TX fd=%d peer=%s:%u opcode=0x%04x flags=0x%04x len=%zu corr=%s",
+                conn->fd, conn->peer_addr, conn->peer_port, opcode, flags, payload_len, corr_buf);
+    return ns_conn_queue_bytes(conn, buf, total_len);
+}
+
+static int ns_send_client_response(NsConn *conn, const NsFrameHeader *req_hdr, uint16_t opcode,
+                                   ProtobufCMessage *message, const Nfs__Status *status) {
+    uint16_t flags = NS_FLAG_RESP;
+    if (status && status->error_code != NS_ERR_OK) {
+        flags |= NS_FLAG_ERROR;
+    }
+    const uint8_t *corr_id = req_hdr ? req_hdr->corr_id : NULL;
+    return ns_conn_send_message(conn, corr_id, opcode, flags, message);
+}
+
+static int ns_set_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) {
+        return -1;
+    }
+    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int ns_create_listener(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+#ifdef SO_REUSEPORT
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof(yes));
+#endif
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET,
+        .sin_addr.s_addr = htonl(INADDR_ANY),
+        .sin_port = htons(port),
+    };
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (ns_set_nonblocking(fd) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 128) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static NsConn *ns_conn_create(int fd, NsConnType type) {
+    NsConn *conn = calloc(1, sizeof(*conn));
+    if (!conn) {
+        return NULL;
+    }
+    conn->fd = fd;
+    conn->type = type;
+    ns_frame_reader_init(&conn->reader);
+    return conn;
+}
+
+static void ns_worker_queue_push(NsWorker *worker, NsWorkItem *item) {
+    pthread_mutex_lock(&worker->queue_mu);
+    if (!worker->queue_tail) {
+        worker->queue_head = worker->queue_tail = item;
+    } else {
+        worker->queue_tail->next = item;
+        worker->queue_tail = item;
+    }
+    pthread_mutex_unlock(&worker->queue_mu);
+    uint64_t one = 1;
+    ssize_t rc = write(worker->event_fd, &one, sizeof(one));
+    (void)rc;
+}
+
+static void ns_worker_attach_conn(NsWorker *worker, NsConn *conn) {
+    conn->worker = worker;
+    conn->next = NULL;
+    conn->prev = worker->conn_tail;
+    if (worker->conn_tail) {
+        worker->conn_tail->next = conn;
+    } else {
+        worker->conn_head = conn;
+    }
+    worker->conn_tail = conn;
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN | EPOLLRDHUP;
+    ev.data.ptr = conn;
+    if (epoll_ctl(worker->epoll_fd, EPOLL_CTL_ADD, conn->fd, &ev) != 0) {
+        NS_LOG_ERROR(worker->runtime->logger, "epoll_ctl add failed: %s", strerror(errno));
+        ns_conn_destroy(conn);
+        return;
+    }
+    worker->conn_count++;
+}
+
+static void ns_worker_detach_conn(NsWorker *worker, NsConn *conn, const char *reason) {
+    if (!conn) {
+        return;
+    }
+    epoll_ctl(worker->epoll_fd, EPOLL_CTL_DEL, conn->fd, NULL);
+    if (conn->prev) {
+        conn->prev->next = conn->next;
+    } else {
+        worker->conn_head = conn->next;
+    }
+    if (conn->next) {
+        conn->next->prev = conn->prev;
+    } else {
+        worker->conn_tail = conn->prev;
+    }
+    if (worker->conn_count > 0) {
+        worker->conn_count--;
+    }
+    if (conn->worker && conn->worker->runtime) {
+        if (conn->type == NS_CONN_SS) {
+            ns_runtime_remove_server_conn(conn->worker->runtime, conn->u.ss.server_id, conn);
+        } else if (conn->type == NS_CONN_CLIENT) {
+            ns_exec_cancel_for_conn(conn->worker->runtime, conn);
+        }
+        if (conn->type == NS_CONN_CLIENT || conn->type == NS_CONN_SS) {
+            NS_LOG_INFO(conn->worker->runtime->logger,
+                        "Closing %s connection %s:%u fd=%d (%s)",
+                        conn->type == NS_CONN_CLIENT ? "client" : "storage server",
+                        conn->peer_addr[0] ? conn->peer_addr : "unknown",
+                        conn->peer_port,
+                        conn->fd,
+                        reason ? reason : "shutdown");
+        }
+    }
+    ns_conn_destroy(conn);
+}
+
+static int ns_worker_handle_frame(void *user, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsConn *conn = user;
+    if (conn->type == NS_CONN_CLIENT) {
+        return ns_handle_client_frame(conn, hdr, payload);
+    } else if (conn->type == NS_CONN_SS) {
+        return ns_handle_ss_frame(conn, hdr, payload);
+    }
+    return -1;
+}
+
+static int ns_conn_on_readable(NsConn *conn) {
+    uint8_t buf[4096];
+    while (true) {
+        ssize_t n = read(conn->fd, buf, sizeof(buf));
+        if (n > 0) {
+            if (ns_frame_reader_feed(&conn->reader, buf, (size_t)n,
+                                     ns_worker_handle_frame, conn,
+                                     conn->worker->runtime->logger) != 0) {
+                NS_LOG_ERROR(conn->worker->runtime->logger,
+                             "Read parse failure fd=%d peer=%s:%u", conn->fd, conn->peer_addr,
+                             conn->peer_port);
+                return -1;
+            }
+        } else if (n == 0) {
+            NS_LOG_INFO(conn->worker->runtime->logger,
+                        "Peer closed fd=%d peer=%s:%u", conn->fd, conn->peer_addr, conn->peer_port);
+            return -1;
+        } else {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            NS_LOG_ERROR(conn->worker->runtime->logger, "Read error fd=%d peer=%s:%u err=%s",
+                         conn->fd, conn->peer_addr, conn->peer_port, strerror(errno));
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void ns_worker_handle_conn_event(NsWorker *worker, NsConn *conn, uint32_t events) {
+    if (events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
+        NS_LOG_WARN(worker->runtime->logger,
+                    "Epoll event close fd=%d peer=%s:%u events=0x%x",
+                    conn->fd, conn->peer_addr, conn->peer_port, events);
+        ns_worker_detach_conn(worker, conn, "epoll error");
+        return;
+    }
+    if (events & EPOLLIN) {
+        if (ns_conn_on_readable(conn) != 0) {
+            ns_worker_detach_conn(worker, conn, "read failure");
+            return;
+        }
+    }
+    if ((events & EPOLLOUT) && conn->send_head) {
+        if (ns_conn_flush_send(conn) != 0) {
+            ns_worker_detach_conn(worker, conn, "write failure");
+            return;
+        }
+    }
+    if (conn->closing && !conn->send_head) {
+        ns_worker_detach_conn(worker, conn, "graceful close");
+    }
+}
+
+static void ns_worker_process_queue(NsWorker *worker) {
+    NsWorkItem *items = NULL;
+    pthread_mutex_lock(&worker->queue_mu);
+    items = worker->queue_head;
+    worker->queue_head = worker->queue_tail = NULL;
+    pthread_mutex_unlock(&worker->queue_mu);
+    while (items) {
+        NsWorkItem *next = items->next;
+        if (items->cmd == NS_WORK_CMD_ADD_CONN) {
+            if (items->conn) {
+                ns_worker_attach_conn(worker, items->conn);
+            }
+        } else if (items->cmd == NS_WORK_CMD_SHUTDOWN) {
+            worker->should_stop = true;
+        }
+        free(items);
+        items = next;
+    }
+}
+
+static void *ns_worker_thread_main(void *arg) {
+    NsWorker *worker = arg;
+    struct epoll_event events[NS_MAX_EVENTS];
+    while (true) {
+        int n = epoll_wait(worker->epoll_fd, events, NS_MAX_EVENTS, 500);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
+            // timeout
+        }
+        if (n > 0) {
+            for (int i = 0; i < n; ++i) {
+                if (events[i].data.ptr == NULL) {
+                    uint64_t value;
+                    ssize_t rc = read(worker->event_fd, &value, sizeof(value));
+                    (void)rc;
+                    ns_worker_process_queue(worker);
+                } else {
+                    NsConn *conn = events[i].data.ptr;
+                    ns_worker_handle_conn_event(worker, conn, events[i].events);
+                }
+            }
+        }
+        if (worker->should_stop && worker->conn_count == 0) {
+            break;
+        }
+    }
+    NsConn *conn = worker->conn_head;
+    while (conn) {
+        NsConn *next = conn->next;
+        ns_conn_destroy(conn);
+        conn = next;
+    }
+    return NULL;
+}
+
+static int ns_worker_init(NsWorker *worker, struct NsRuntime *runtime, NsConnType type, int id) {
+    memset(worker, 0, sizeof(*worker));
+    worker->runtime = runtime;
+    worker->type = type;
+    worker->id = id;
+    worker->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+    if (worker->epoll_fd < 0) {
+        return -1;
+    }
+    worker->event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (worker->event_fd < 0) {
+        close(worker->epoll_fd);
+        return -1;
+    }
+    if (pthread_mutex_init(&worker->queue_mu, NULL) != 0) {
+        close(worker->event_fd);
+        close(worker->epoll_fd);
+        return -1;
+    }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.ptr = NULL;
+    if (epoll_ctl(worker->epoll_fd, EPOLL_CTL_ADD, worker->event_fd, &ev) != 0) {
+        pthread_mutex_destroy(&worker->queue_mu);
+        close(worker->event_fd);
+        close(worker->epoll_fd);
+        return -1;
+    }
+    if (pthread_create(&worker->thread, NULL, ns_worker_thread_main, worker) != 0) {
+        epoll_ctl(worker->epoll_fd, EPOLL_CTL_DEL, worker->event_fd, NULL);
+        pthread_mutex_destroy(&worker->queue_mu);
+        close(worker->event_fd);
+        close(worker->epoll_fd);
+        return -1;
+    }
+    return 0;
+}
+
+static void ns_worker_shutdown(NsWorker *worker) {
+    if (!worker) {
+        return;
+    }
+    NsWorkItem *item = calloc(1, sizeof(*item));
+    if (item) {
+        item->cmd = NS_WORK_CMD_SHUTDOWN;
+        ns_worker_queue_push(worker, item);
+    } else {
+        worker->should_stop = true;
+        uint64_t one = 1;
+        ssize_t rc = write(worker->event_fd, &one, sizeof(one));
+        (void)rc;
+    }
+    pthread_join(worker->thread, NULL);
+    epoll_ctl(worker->epoll_fd, EPOLL_CTL_DEL, worker->event_fd, NULL);
+    close(worker->event_fd);
+    close(worker->epoll_fd);
+    pthread_mutex_destroy(&worker->queue_mu);
+}
+
+static int ns_worker_pool_init(NsWorkerPool *pool, NsRuntime *runtime, NsConnType type, size_t count) {
+    memset(pool, 0, sizeof(*pool));
+    pool->worker_count = count;
+    pool->threshold = 2;
+    if (pthread_mutex_init(&pool->lb_mu, NULL) != 0) {
+        return -1;
+    }
+    pool->workers = calloc(count, sizeof(NsWorker));
+    if (!pool->workers) {
+        pthread_mutex_destroy(&pool->lb_mu);
+        return -1;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (ns_worker_init(&pool->workers[i], runtime, type, (int)i) != 0) {
+            for (size_t j = 0; j < i; ++j) {
+                ns_worker_shutdown(&pool->workers[j]);
+            }
+            free(pool->workers);
+            pthread_mutex_destroy(&pool->lb_mu);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void ns_worker_pool_shutdown(NsWorkerPool *pool) {
+    if (!pool || !pool->workers) {
+        return;
+    }
+    for (size_t i = 0; i < pool->worker_count; ++i) {
+        ns_worker_shutdown(&pool->workers[i]);
+    }
+    free(pool->workers);
+    pthread_mutex_destroy(&pool->lb_mu);
+    pool->workers = NULL;
+    pool->worker_count = 0;
+}
+
+static NsWorker *ns_worker_pool_pick(NsWorkerPool *pool) {
+    if (!pool || pool->worker_count == 0) {
+        return NULL;
+    }
+    pthread_mutex_lock(&pool->lb_mu);
+    size_t start = pool->next_index;
+    NsWorker *selected = NULL;
+    for (size_t i = 0; i < pool->worker_count; ++i) {
+        size_t idx = (start + i) % pool->worker_count;
+        NsWorker *candidate = &pool->workers[idx];
+        if (candidate->conn_count < pool->threshold) {
+            selected = candidate;
+            pool->next_index = (idx + 1) % pool->worker_count;
+            break;
+        }
+    }
+    if (!selected) {
+        pool->threshold *= 2;
+        selected = &pool->workers[pool->next_index];
+        pool->next_index = (pool->next_index + 1) % pool->worker_count;
+    }
+    pthread_mutex_unlock(&pool->lb_mu);
+    return selected;
+}
+
+static int ns_worker_pool_add_conn(NsWorkerPool *pool, NsConn *conn) {
+    NsWorker *worker = ns_worker_pool_pick(pool);
+    if (!worker) {
+        return -1;
+    }
+    NsWorkItem *item = calloc(1, sizeof(*item));
+    if (!item) {
+        return -1;
+    }
+    item->cmd = NS_WORK_CMD_ADD_CONN;
+    item->conn = conn;
+    ns_worker_queue_push(worker, item);
+    return 0;
+}
+
+static void ns_send_not_implemented(NsConn *conn, const NsFrameHeader *hdr) {
+    Nfs__Status status;
+    ns_status_set(&status, NULL, 0, NS_ERR_NOT_IMPLEMENTED, NULL);
+    ns_send_client_response(conn, hdr, hdr ? hdr->opcode : 0, NULL, &status);
+}
+
+static void ns_handle_register(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    Nfs__RegisterResp resp = NFS__REGISTER_RESP__INIT;
+    Nfs__Status status;
+    char status_msg[256];
+    resp.status = &status;
+    if (!payload || hdr->payload_len == 0) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Missing payload");
+        ns_send_client_response(conn, hdr, NS_OPCODE_REGISTER, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    Nfs__RegisterReq *req = nfs__register_req__unpack(NULL, hdr->payload_len, payload);
+    if (!req || !ns_validate_username(req->username)) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Invalid username");
+        ns_send_client_response(conn, hdr, NS_OPCODE_REGISTER, (ProtobufCMessage *)&resp, &status);
+        if (req) {
+            nfs__register_req__free_unpacked(req, NULL);
+        }
+        return;
+    }
+    NsUser *user = NULL;
+    pthread_rwlock_wrlock(&runtime->state_lock);
+    NsUser *existing = ns_state_get_user_by_name(runtime->state, req->username);
+    if (!existing) {
+        user = ns_state_add_user(runtime->state, runtime->state->next_user_id, req->username);
+    }
+    pthread_rwlock_unlock(&runtime->state_lock);
+    if (existing || !user) {
+        uint32_t code = existing ? NS_ERR_NAME_EXISTS : NS_ERR_INTERNAL;
+        ns_status_set(&status, status_msg, sizeof(status_msg), code,
+                      existing ? "Username already exists" : "Unable to create user");
+        ns_send_client_response(conn, hdr, NS_OPCODE_REGISTER, (ProtobufCMessage *)&resp, &status);
+        nfs__register_req__free_unpacked(req, NULL);
+        return;
+    }
+    NsJournalEntry entry = {0};
+    entry.op = NS_JOURNAL_OP_ADD_USER;
+    entry.data.add_user.user_id = user->user_id;
+    snprintf(entry.data.add_user.username, sizeof(entry.data.add_user.username), "%s", user->username);
+    ns_persist_append_entry(runtime->persist, &entry);
+
+    resp.user_id = user->user_id;
+    ns_status_ok(&status);
+    ns_send_client_response(conn, hdr, NS_OPCODE_REGISTER, (ProtobufCMessage *)&resp, &status);
+    nfs__register_req__free_unpacked(req, NULL);
+}
+
+static void ns_handle_login(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    Nfs__LoginResp resp = NFS__LOGIN_RESP__INIT;
+    Nfs__Status status;
+    char status_msg[256];
+    resp.status = &status;
+    if (!payload || hdr->payload_len == 0) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Missing payload");
+        ns_send_client_response(conn, hdr, NS_OPCODE_LOGIN, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    Nfs__LoginReq *req = nfs__login_req__unpack(NULL, hdr->payload_len, payload);
+    if (!req || !ns_validate_username(req->username)) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Invalid username");
+        ns_send_client_response(conn, hdr, NS_OPCODE_LOGIN, (ProtobufCMessage *)&resp, &status);
+        if (req) {
+            nfs__login_req__free_unpacked(req, NULL);
+        }
+        return;
+    }
+    NsUser *user = NULL;
+    pthread_rwlock_rdlock(&runtime->state_lock);
+    user = ns_state_get_user_by_name(runtime->state, req->username);
+    pthread_rwlock_unlock(&runtime->state_lock);
+    if (!user) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_NOT_FOUND, "Unknown user");
+        ns_send_client_response(conn, hdr, NS_OPCODE_LOGIN, (ProtobufCMessage *)&resp, &status);
+        nfs__login_req__free_unpacked(req, NULL);
+        return;
+    }
+    uint64_t now = ns_now_seconds();
+    conn->u.client.logged_in = true;
+    conn->u.client.user_id = user->user_id;
+    snprintf(conn->u.client.username, sizeof(conn->u.client.username), "%s", user->username);
+    conn->u.client.login_time = now;
+    conn->u.client.login_expires = now + NS_SESSION_TIMEOUT_SECONDS;
+
+    resp.user_id = user->user_id;
+    resp.expires_unix = (int64_t)conn->u.client.login_expires;
+    ns_status_ok(&status);
+    ns_send_client_response(conn, hdr, NS_OPCODE_LOGIN, (ProtobufCMessage *)&resp, &status);
+    nfs__login_req__free_unpacked(req, NULL);
+}
+
+static void ns_handle_view(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    Nfs__ViewResp resp = NFS__VIEW_RESP__INIT;
+    Nfs__Status status;
+    char status_msg[256];
+    resp.status = &status;
+    uint32_t err = ns_client_check_session(conn, status_msg, sizeof(status_msg));
+    if (err != NS_ERR_OK) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), err, "%s", status_msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_VIEW, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    Nfs__ViewReq *req = NULL;
+    if (payload && hdr->payload_len > 0) {
+        req = nfs__view_req__unpack(NULL, hdr->payload_len, payload);
+    }
+    uint32_t flags = req ? req->view_flags : 0;
+    bool view_all = (flags & 0x1) != 0;
+
+    Nfs__FileSummary **file_ptrs = NULL;
+    size_t file_count = 0;
+    pthread_rwlock_rdlock(&runtime->state_lock);
+    size_t total = runtime->state->files.len;
+    if (total > 0) {
+        file_ptrs = calloc(total, sizeof(Nfs__FileSummary *));
+    }
+    for (size_t i = 0; i < runtime->state->files.len; ++i) {
+        NsFile *file = &runtime->state->files.items[i];
+        bool include = view_all;
+        if (!include) {
+            include = (file->owner_user_id == conn->u.client.user_id) ||
+                      ns_state_user_can_read(runtime->state, file->file_id, conn->u.client.user_id);
+        }
+        if (include && file_ptrs) {
+            file_ptrs[file_count++] = &file->summary;
+        } else if (include) {
+            file_count++;
+        }
+    }
+    pthread_rwlock_unlock(&runtime->state_lock);
+
+    resp.n_files = file_count;
+    resp.files = file_ptrs;
+    ns_status_ok(&status);
+    ns_send_client_response(conn, hdr, NS_OPCODE_VIEW, (ProtobufCMessage *)&resp, &status);
+    free(file_ptrs);
+    if (req) {
+        nfs__view_req__free_unpacked(req, NULL);
+    }
+}
+
+static void ns_handle_list_users(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    (void)payload;
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    Nfs__ListUsersResp resp = NFS__LIST_USERS_RESP__INIT;
+    Nfs__Status status;
+    char status_msg[256];
+    resp.status = &status;
+    uint32_t err = ns_client_check_session(conn, status_msg, sizeof(status_msg));
+    if (err != NS_ERR_OK) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), err, "%s", status_msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_LIST_USERS, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    pthread_rwlock_rdlock(&runtime->state_lock);
+    size_t total = runtime->state->users.len;
+    Nfs__UserSummary *storage = NULL;
+    Nfs__UserSummary **ptrs = NULL;
+    if (total > 0) {
+        storage = calloc(total, sizeof(Nfs__UserSummary));
+        ptrs = calloc(total, sizeof(Nfs__UserSummary *));
+    }
+    for (size_t i = 0; i < total; ++i) {
+        Nfs__UserSummary *summary = &storage[i];
+        nfs__user_summary__init(summary);
+        summary->user_id = runtime->state->users.items[i].user_id;
+        summary->username = runtime->state->users.items[i].username;
+        ptrs[i] = summary;
+    }
+    pthread_rwlock_unlock(&runtime->state_lock);
+
+    resp.n_users = total;
+    resp.users = ptrs;
+    ns_status_ok(&status);
+    ns_send_client_response(conn, hdr, NS_OPCODE_LIST_USERS, (ProtobufCMessage *)&resp, &status);
+    free(ptrs);
+    free(storage);
+}
+
+static void ns_handle_info(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    Nfs__InfoResp resp = NFS__INFO_RESP__INIT;
+    Nfs__Status status;
+    char status_msg[256];
+    resp.status = &status;
+    uint32_t err = ns_client_check_session(conn, status_msg, sizeof(status_msg));
+    if (err != NS_ERR_OK) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), err, "%s", status_msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_INFO, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    if (!payload || hdr->payload_len == 0) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Missing payload");
+        ns_send_client_response(conn, hdr, NS_OPCODE_INFO, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    Nfs__InfoReq *req = nfs__info_req__unpack(NULL, hdr->payload_len, payload);
+    if (!req || !ns_validate_filename(req->filename)) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Invalid filename");
+        ns_send_client_response(conn, hdr, NS_OPCODE_INFO, (ProtobufCMessage *)&resp, &status);
+        if (req) {
+            nfs__info_req__free_unpacked(req, NULL);
+        }
+        return;
+    }
+
+    NsFile *file = NULL;
+    NsStringArray readers = {0};
+    NsStringArray writers = {0};
+    pthread_rwlock_rdlock(&runtime->state_lock);
+    file = ns_state_get_file_by_name(runtime->state, req->filename);
+    if (file) {
+        NsUser *owner = ns_state_get_user_by_id(runtime->state, file->owner_user_id);
+        if (owner) {
+            ns_string_array_push(&readers, owner->username);
+            ns_string_array_push(&writers, owner->username);
+        }
+        for (size_t i = 0; i < runtime->state->acls.len; ++i) {
+            NsAccess *access = &runtime->state->acls.items[i];
+            if (access->file_id != file->file_id) {
+                continue;
+            }
+            NsUser *user = ns_state_get_user_by_id(runtime->state, access->user_id);
+            if (!user) {
+                continue;
+            }
+            ns_string_array_push(&readers, user->username);
+            if (access->can_write) {
+                ns_string_array_push(&writers, user->username);
+            }
+        }
+    }
+    pthread_rwlock_unlock(&runtime->state_lock);
+
+    if (!file) {
+        ns_string_array_free(&readers);
+        ns_string_array_free(&writers);
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_NOT_FOUND, "File not found");
+        ns_send_client_response(conn, hdr, NS_OPCODE_INFO, (ProtobufCMessage *)&resp, &status);
+        nfs__info_req__free_unpacked(req, NULL);
+        return;
+    }
+    char meta_msg[256];
+    uint32_t meta_code = ns_request_file_metadata(runtime, hdr, file, meta_msg, sizeof(meta_msg));
+    if (meta_code != NS_ERR_OK && meta_code != NS_ERR_SS_UNAVAILABLE) {
+        NS_LOG_WARN(runtime->logger, "Metadata refresh failed: %s", meta_msg);
+    }
+
+    resp.info = &file->summary;
+    resp.readers = readers.items;
+    resp.n_readers = readers.count;
+    resp.writers = writers.items;
+    resp.n_writers = writers.count;
+    ns_status_ok(&status);
+    ns_send_client_response(conn, hdr, NS_OPCODE_INFO, (ProtobufCMessage *)&resp, &status);
+    ns_string_array_free(&readers);
+    ns_string_array_free(&writers);
+    nfs__info_req__free_unpacked(req, NULL);
+}
+
+static void ns_handle_add_access(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    Nfs__MutateAccessResp resp = NFS__MUTATE_ACCESS_RESP__INIT;
+    Nfs__Status status;
+    char status_msg[256];
+    resp.status = &status;
+    uint32_t err = ns_client_check_session(conn, status_msg, sizeof(status_msg));
+    if (err != NS_ERR_OK) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), err, "%s", status_msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_ADD_ACCESS, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    if (!payload || hdr->payload_len == 0) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Missing payload");
+        ns_send_client_response(conn, hdr, NS_OPCODE_ADD_ACCESS, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    Nfs__AddAccessReq *req = nfs__add_access_req__unpack(NULL, hdr->payload_len, payload);
+    if (!req || !ns_validate_filename(req->filename) || !ns_validate_username(req->target_user)) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Invalid arguments");
+        ns_send_client_response(conn, hdr, NS_OPCODE_ADD_ACCESS, (ProtobufCMessage *)&resp, &status);
+        if (req) {
+            nfs__add_access_req__free_unpacked(req, NULL);
+        }
+        return;
+    }
+    pthread_rwlock_wrlock(&runtime->state_lock);
+    NsFile *file = ns_state_get_file_by_name(runtime->state, req->filename);
+    NsUser *target = ns_state_get_user_by_name(runtime->state, req->target_user);
+    bool is_owner = file && file->owner_user_id == conn->u.client.user_id;
+    NsAccess *access = NULL;
+    if (file && target && is_owner && target->user_id != file->owner_user_id) {
+        bool can_write = req->mode == NFS__ACCESS_MODE__WRITE;
+        access = ns_state_set_access(runtime->state, file->file_id, target->user_id, can_write);
+    }
+    pthread_rwlock_unlock(&runtime->state_lock);
+    if (!file) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_NOT_FOUND, "File not found");
+    } else if (!target) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_NOT_FOUND, "Target user not found");
+    } else if (!is_owner) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_FORBIDDEN, "Only owner may modify access");
+    } else if (!access) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_INTERNAL, "Failed to update ACL");
+    } else {
+        ns_status_ok(&status);
+        NsJournalEntry entry = {0};
+        entry.op = NS_JOURNAL_OP_SET_ACL;
+        entry.data.set_acl.file_id = file->file_id;
+        entry.data.set_acl.user_id = target->user_id;
+        entry.data.set_acl.can_write = access->can_write;
+        ns_persist_append_entry(runtime->persist, &entry);
+    }
+    ns_send_client_response(conn, hdr, NS_OPCODE_ADD_ACCESS, (ProtobufCMessage *)&resp, &status);
+    if (req) {
+        nfs__add_access_req__free_unpacked(req, NULL);
+    }
+}
+
+static void ns_handle_remove_access(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    Nfs__MutateAccessResp resp = NFS__MUTATE_ACCESS_RESP__INIT;
+    Nfs__Status status;
+    char status_msg[256];
+    resp.status = &status;
+    uint32_t err = ns_client_check_session(conn, status_msg, sizeof(status_msg));
+    if (err != NS_ERR_OK) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), err, "%s", status_msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_REM_ACCESS, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    if (!payload || hdr->payload_len == 0) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Missing payload");
+        ns_send_client_response(conn, hdr, NS_OPCODE_REM_ACCESS, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    Nfs__RemAccessReq *req = nfs__rem_access_req__unpack(NULL, hdr->payload_len, payload);
+    if (!req || !ns_validate_filename(req->filename) || !ns_validate_username(req->target_user)) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Invalid arguments");
+        ns_send_client_response(conn, hdr, NS_OPCODE_REM_ACCESS, (ProtobufCMessage *)&resp, &status);
+        if (req) {
+            nfs__rem_access_req__free_unpacked(req, NULL);
+        }
+        return;
+    }
+    bool removed = false;
+    bool permitted = false;
+    pthread_rwlock_wrlock(&runtime->state_lock);
+    NsFile *file = ns_state_get_file_by_name(runtime->state, req->filename);
+    NsUser *target = ns_state_get_user_by_name(runtime->state, req->target_user);
+    if (file && target && file->owner_user_id == conn->u.client.user_id &&
+        target->user_id != file->owner_user_id) {
+        permitted = true;
+        size_t before = runtime->state->acls.len;
+        ns_state_remove_access(runtime->state, file->file_id, target->user_id);
+        removed = (before != runtime->state->acls.len);
+    }
+    pthread_rwlock_unlock(&runtime->state_lock);
+    if (!file) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_NOT_FOUND, "File not found");
+    } else if (!target) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_NOT_FOUND, "Target user not found");
+    } else if (!permitted) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_FORBIDDEN, "Only owner may modify access");
+    } else {
+        ns_status_ok(&status);
+        if (removed) {
+            NsJournalEntry entry = {0};
+            entry.op = NS_JOURNAL_OP_REMOVE_ACL;
+            entry.data.remove_acl.file_id = file->file_id;
+            entry.data.remove_acl.user_id = target->user_id;
+            ns_persist_append_entry(runtime->persist, &entry);
+        }
+    }
+    ns_send_client_response(conn, hdr, NS_OPCODE_REM_ACCESS, (ProtobufCMessage *)&resp, &status);
+    if (req) {
+        nfs__rem_access_req__free_unpacked(req, NULL);
+    }
+}
+
+static void ns_handle_exec(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    Nfs__ExecResp resp = NFS__EXEC_RESP__INIT;
+    Nfs__Status status;
+    char status_msg[256];
+    resp.status = &status;
+    uint32_t err = ns_client_check_session(conn, status_msg, sizeof(status_msg));
+    if (err != NS_ERR_OK) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), err, "%s", status_msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_EXECUTE, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    if (!payload || hdr->payload_len == 0) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Missing payload");
+        ns_send_client_response(conn, hdr, NS_OPCODE_EXECUTE, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    Nfs__ExecReq *req = nfs__exec_req__unpack(NULL, hdr->payload_len, payload);
+    if (!req || !ns_validate_filename(req->filename)) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Invalid filename");
+        ns_send_client_response(conn, hdr, NS_OPCODE_EXECUTE, (ProtobufCMessage *)&resp, &status);
+        if (req) {
+            nfs__exec_req__free_unpacked(req, NULL);
+        }
+        return;
+    }
+    NsFilePlacement placement;
+    uint32_t code = ns_prepare_ticket(runtime, req->filename, conn->u.client.user_id, false, &placement,
+                                      status_msg, sizeof(status_msg));
+    if (code != NS_ERR_OK) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), code, status_msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_EXECUTE, (ProtobufCMessage *)&resp, &status);
+        nfs__exec_req__free_unpacked(req, NULL);
+        return;
+    }
+    NsServerConnInfo *server_info = ns_runtime_get_server_conn(runtime, placement.server_id);
+    if (!server_info || !server_info->conn) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_SS_UNAVAILABLE, "Storage server offline");
+        ns_send_client_response(conn, hdr, NS_OPCODE_EXECUTE, (ProtobufCMessage *)&resp, &status);
+        nfs__exec_req__free_unpacked(req, NULL);
+        return;
+    }
+    NsExecContext *ctx = ns_exec_ctx_create(runtime, conn, hdr->corr_id);
+    if (!ctx) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_INTERNAL, "Unable to allocate exec context");
+        ns_send_client_response(conn, hdr, NS_OPCODE_EXECUTE, (ProtobufCMessage *)&resp, &status);
+        nfs__exec_req__free_unpacked(req, NULL);
+        return;
+    }
+    ctx->file_id = placement.file_id;
+    ctx->server_id = placement.server_id;
+
+    Nfs__SsFetchFileReq fetch = NFS__SS_FETCH_FILE_REQ__INIT;
+    fetch.server_id = placement.server_id;
+    fetch.file_id = placement.file_id;
+
+    if (ns_conn_send_message(server_info->conn, hdr->corr_id, NS_OPCODE_SS_FETCH_FILE, NS_FLAG_REQ,
+                             (ProtobufCMessage *)&fetch) != 0) {
+        NsExecContext *removed = ns_exec_ctx_pop(runtime, hdr->corr_id);
+        if (removed) {
+            ns_exec_ctx_free(removed);
+        }
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_SS_UNAVAILABLE, "Failed to reach storage server");
+        ns_send_client_response(conn, hdr, NS_OPCODE_EXECUTE, (ProtobufCMessage *)&resp, &status);
+        nfs__exec_req__free_unpacked(req, NULL);
+        return;
+    }
+    nfs__exec_req__free_unpacked(req, NULL);
+}
+static void ns_handle_delete(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    Nfs__DeleteResp resp = NFS__DELETE_RESP__INIT;
+    Nfs__Status status;
+    char status_msg[256];
+    resp.status = &status;
+    uint32_t err = ns_client_check_session(conn, status_msg, sizeof(status_msg));
+    if (err != NS_ERR_OK) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), err, "%s", status_msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_DELETE, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    if (!payload || hdr->payload_len == 0) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Missing payload");
+        ns_send_client_response(conn, hdr, NS_OPCODE_DELETE, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    Nfs__DeleteReq *req = nfs__delete_req__unpack(NULL, hdr->payload_len, payload);
+    if (!req || !ns_validate_filename(req->filename)) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Invalid filename");
+        ns_send_client_response(conn, hdr, NS_OPCODE_DELETE, (ProtobufCMessage *)&resp, &status);
+        if (req) {
+            nfs__delete_req__free_unpacked(req, NULL);
+        }
+        return;
+    }
+    pthread_rwlock_wrlock(&runtime->state_lock);
+    NsFile *file = ns_state_get_file_by_name(runtime->state, req->filename);
+    if (!file) {
+        pthread_rwlock_unlock(&runtime->state_lock);
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_NOT_FOUND, "File not found");
+        ns_send_client_response(conn, hdr, NS_OPCODE_DELETE, (ProtobufCMessage *)&resp, &status);
+        nfs__delete_req__free_unpacked(req, NULL);
+        return;
+    }
+    if (file->owner_user_id != conn->u.client.user_id) {
+        pthread_rwlock_unlock(&runtime->state_lock);
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_FORBIDDEN, "Only owner may delete");
+        ns_send_client_response(conn, hdr, NS_OPCODE_DELETE, (ProtobufCMessage *)&resp, &status);
+        nfs__delete_req__free_unpacked(req, NULL);
+        return;
+    }
+    uint64_t file_id = file->file_id;
+    uint64_t server_id = file->primary_server_id;
+    pthread_rwlock_unlock(&runtime->state_lock);
+
+    NsServerConnInfo *server_info = ns_runtime_get_server_conn(runtime, server_id);
+    if (!server_info || !server_info->conn) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_SS_UNAVAILABLE, "Storage server unavailable");
+        ns_send_client_response(conn, hdr, NS_OPCODE_DELETE, (ProtobufCMessage *)&resp, &status);
+        nfs__delete_req__free_unpacked(req, NULL);
+        return;
+    }
+
+    Nfs__SsDeleteReq ss_req = NFS__SS_DELETE_REQ__INIT;
+    ss_req.server_id = server_id;
+    ss_req.file_id = file_id;
+    ss_req.filename = req->filename;
+
+    NsRpcResult rpc;
+    ns_rpc_result_init(&rpc);
+    NsPendingRequest *pending = ns_pending_register(runtime, NS_OPCODE_SS_DELETE, &rpc, hdr->corr_id);
+    if (!pending) {
+        ns_rpc_result_destroy(&rpc);
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_INTERNAL, "Internal error");
+        ns_send_client_response(conn, hdr, NS_OPCODE_DELETE, (ProtobufCMessage *)&resp, &status);
+        nfs__delete_req__free_unpacked(req, NULL);
+        return;
+    }
+    if (ns_conn_send_message(server_info->conn, hdr->corr_id, NS_OPCODE_SS_DELETE, NS_FLAG_REQ,
+                             (ProtobufCMessage *)&ss_req) != 0) {
+        NsPendingRequest *removed = ns_pending_remove(runtime, hdr->corr_id);
+        if (removed) {
+            free(removed);
+        }
+        ns_rpc_result_destroy(&rpc);
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_SS_UNAVAILABLE, "Failed to reach storage server");
+        ns_send_client_response(conn, hdr, NS_OPCODE_DELETE, (ProtobufCMessage *)&resp, &status);
+        nfs__delete_req__free_unpacked(req, NULL);
+        return;
+    }
+    uint32_t rpc_code = ns_rpc_result_wait(&rpc, 5000, status_msg, sizeof(status_msg));
+    ns_rpc_result_destroy(&rpc);
+    if (rpc_code != NS_ERR_OK) {
+        NsPendingRequest *removed = ns_pending_remove(runtime, hdr->corr_id);
+        if (removed) {
+            free(removed);
+        }
+        ns_status_set(&status, status_msg, sizeof(status_msg), rpc_code, status_msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_DELETE, (ProtobufCMessage *)&resp, &status);
+        nfs__delete_req__free_unpacked(req, NULL);
+        return;
+    }
+
+    pthread_rwlock_wrlock(&runtime->state_lock);
+    ns_state_remove_file(runtime->state, file_id);
+    ns_state_clear_acls(runtime->state, file_id);
+    pthread_rwlock_unlock(&runtime->state_lock);
+
+    NsJournalEntry entry = {0};
+    entry.op = NS_JOURNAL_OP_DELETE_FILE;
+    entry.data.delete_file.file_id = file_id;
+    ns_persist_append_entry(runtime->persist, &entry);
+
+    ns_status_ok(&status);
+    ns_send_client_response(conn, hdr, NS_OPCODE_DELETE, (ProtobufCMessage *)&resp, &status);
+    nfs__delete_req__free_unpacked(req, NULL);
+}
+
+static void ns_handle_create(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    Nfs__CreateResp resp = NFS__CREATE_RESP__INIT;
+    Nfs__Status status;
+    char status_msg[256];
+    resp.status = &status;
+    uint32_t err = ns_client_check_session(conn, status_msg, sizeof(status_msg));
+    if (err != NS_ERR_OK) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), err, "%s", status_msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_CREATE, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    if (!payload || hdr->payload_len == 0) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Missing payload");
+        ns_send_client_response(conn, hdr, NS_OPCODE_CREATE, (ProtobufCMessage *)&resp, &status);
+        return;
+    }
+    Nfs__CreateReq *req = nfs__create_req__unpack(NULL, hdr->payload_len, payload);
+    if (!req || !ns_validate_filename(req->filename)) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_BAD_REQUEST, "Invalid filename");
+        ns_send_client_response(conn, hdr, NS_OPCODE_CREATE, (ProtobufCMessage *)&resp, &status);
+        if (req) {
+            nfs__create_req__free_unpacked(req, NULL);
+        }
+        return;
+    }
+    pthread_rwlock_wrlock(&runtime->state_lock);
+    NsFile *existing = ns_state_get_file_by_name(runtime->state, req->filename);
+    if (existing) {
+        pthread_rwlock_unlock(&runtime->state_lock);
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_NAME_EXISTS, "File exists");
+        ns_send_client_response(conn, hdr, NS_OPCODE_CREATE, (ProtobufCMessage *)&resp, &status);
+        nfs__create_req__free_unpacked(req, NULL);
+        return;
+    }
+    NsServerConnInfo *server_info = ns_runtime_pick_server(runtime);
+    if (!server_info || !server_info->conn) {
+        pthread_rwlock_unlock(&runtime->state_lock);
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_SS_UNAVAILABLE, "No storage server");
+        ns_send_client_response(conn, hdr, NS_OPCODE_CREATE, (ProtobufCMessage *)&resp, &status);
+        nfs__create_req__free_unpacked(req, NULL);
+        return;
+    }
+    uint64_t file_id = runtime->state->next_file_id;
+    pthread_rwlock_unlock(&runtime->state_lock);
+
+    Nfs__SsCreateReq ss_req = NFS__SS_CREATE_REQ__INIT;
+    ss_req.server_id = server_info->server_id;
+    ss_req.file_id = file_id;
+    ss_req.filename = req->filename;
+    ss_req.owner = conn->u.client.username;
+
+    NsRpcResult rpc;
+    ns_rpc_result_init(&rpc);
+    NsPendingRequest *pending = ns_pending_register(runtime, NS_OPCODE_SS_CREATE, &rpc, hdr->corr_id);
+    if (!pending) {
+        ns_rpc_result_destroy(&rpc);
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_INTERNAL, "Internal error");
+        ns_send_client_response(conn, hdr, NS_OPCODE_CREATE, (ProtobufCMessage *)&resp, &status);
+        nfs__create_req__free_unpacked(req, NULL);
+        return;
+    }
+    if (ns_conn_send_message(server_info->conn, hdr->corr_id, NS_OPCODE_SS_CREATE, NS_FLAG_REQ,
+                             (ProtobufCMessage *)&ss_req) != 0) {
+        NsPendingRequest *removed = ns_pending_remove(runtime, hdr->corr_id);
+        if (removed) {
+            free(removed);
+        }
+        ns_rpc_result_destroy(&rpc);
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_SS_UNAVAILABLE, "Failed to reach storage server");
+        ns_send_client_response(conn, hdr, NS_OPCODE_CREATE, (ProtobufCMessage *)&resp, &status);
+        nfs__create_req__free_unpacked(req, NULL);
+        return;
+    }
+    uint32_t rpc_code = ns_rpc_result_wait(&rpc, 5000, status_msg, sizeof(status_msg));
+    ns_rpc_result_destroy(&rpc);
+    if (rpc_code != NS_ERR_OK) {
+        NsPendingRequest *removed = ns_pending_remove(runtime, hdr->corr_id);
+        if (removed) {
+            free(removed);
+        }
+        ns_status_set(&status, status_msg, sizeof(status_msg), rpc_code, status_msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_CREATE, (ProtobufCMessage *)&resp, &status);
+        nfs__create_req__free_unpacked(req, NULL);
+        return;
+    }
+
+    pthread_rwlock_wrlock(&runtime->state_lock);
+    NsFile *created = ns_state_add_file(runtime->state, file_id, req->filename, conn->u.client.user_id,
+                                        conn->u.client.username, server_info->server_id);
+    pthread_rwlock_unlock(&runtime->state_lock);
+    if (!created) {
+        pthread_rwlock_rdlock(&runtime->state_lock);
+        NsFile *dup = ns_state_get_file_by_name(runtime->state, req->filename);
+        pthread_rwlock_unlock(&runtime->state_lock);
+        uint32_t code = dup ? NS_ERR_NAME_EXISTS : NS_ERR_INTERNAL;
+        const char *msg = dup ? "File exists" : "Failed to record file";
+        ns_status_set(&status, status_msg, sizeof(status_msg), code, msg);
+        ns_send_client_response(conn, hdr, NS_OPCODE_CREATE, (ProtobufCMessage *)&resp, &status);
+        nfs__create_req__free_unpacked(req, NULL);
+        return;
+    }
+
+    NsJournalEntry entry = {0};
+    entry.op = NS_JOURNAL_OP_ADD_FILE;
+    entry.data.add_file.file_id = file_id;
+    snprintf(entry.data.add_file.filename, sizeof(entry.data.add_file.filename), "%s", req->filename);
+    entry.data.add_file.owner_user_id = conn->u.client.user_id;
+    snprintf(entry.data.add_file.owner_username, sizeof(entry.data.add_file.owner_username), "%s",
+             conn->u.client.username);
+    entry.data.add_file.primary_server_id = server_info->server_id;
+    ns_persist_append_entry(runtime->persist, &entry);
+
+    resp.file_id = file_id;
+    ns_status_ok(&status);
+    ns_send_client_response(conn, hdr, NS_OPCODE_CREATE, (ProtobufCMessage *)&resp, &status);
+    nfs__create_req__free_unpacked(req, NULL);
+}
+
+static int ns_handle_client_frame(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    if (!hdr) {
+        return -1;
+    }
+    switch (hdr->opcode) {
+    case NS_OPCODE_REGISTER:
+        ns_handle_register(conn, hdr, payload);
+        break;
+    case NS_OPCODE_LOGIN:
+        ns_handle_login(conn, hdr, payload);
+        break;
+    case NS_OPCODE_VIEW:
+        ns_handle_view(conn, hdr, payload);
+        break;
+    case NS_OPCODE_INFO:
+        ns_handle_info(conn, hdr, payload);
+        break;
+    case NS_OPCODE_LIST_USERS:
+        ns_handle_list_users(conn, hdr, payload);
+        break;
+    case NS_OPCODE_ADD_ACCESS:
+        ns_handle_add_access(conn, hdr, payload);
+        break;
+    case NS_OPCODE_REM_ACCESS:
+        ns_handle_remove_access(conn, hdr, payload);
+        break;
+    case NS_OPCODE_CREATE:
+        ns_handle_create(conn, hdr, payload);
+        break;
+    case NS_OPCODE_DELETE:
+        ns_handle_delete(conn, hdr, payload);
+        break;
+    case NS_OPCODE_EXECUTE:
+        ns_handle_exec(conn, hdr, payload);
+        break;
+    case NS_OPCODE_READ_TICKET:
+        ns_handle_read_ticket(conn, hdr, payload);
+        break;
+    case NS_OPCODE_WRITE_TICKET:
+        ns_handle_write_ticket(conn, hdr, payload);
+        break;
+    case NS_OPCODE_STREAM_TICKET:
+        ns_handle_stream_ticket(conn, hdr, payload);
+        break;
+    case NS_OPCODE_UNDO_TICKET:
+        ns_handle_undo_ticket(conn, hdr, payload);
+        break;
+    default:
+        NS_LOG_WARN(conn->worker->runtime->logger, "Unknown opcode 0x%04x", hdr->opcode);
+        ns_send_not_implemented(conn, hdr);
+        break;
+    }
+    if (hdr->flags & NS_FLAG_STOP) {
+        conn->closing = true;
+    }
+    return 0;
+}
+
+static void ns_handle_ss_register(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    Nfs__SsRegisterResp resp = NFS__SS_REGISTER_RESP__INIT;
+    Nfs__Status status;
+    ns_status_ok(&status);
+    resp.status = &status;
+    if (!payload || hdr->payload_len == 0) {
+        ns_status_set(&status, NULL, 0, NS_ERR_BAD_REQUEST, "Missing payload");
+        ns_conn_send_message(conn, hdr->corr_id, NS_OPCODE_SS_REGISTER, NS_FLAG_RESP | NS_FLAG_ERROR,
+                             (ProtobufCMessage *)&resp);
+        return;
+    }
+    Nfs__SsRegisterReq *req = nfs__ss_register_req__unpack(NULL, hdr->payload_len, payload);
+    if (!req) {
+        ns_status_set(&status, NULL, 0, NS_ERR_BAD_REQUEST, "Malformed register request");
+        ns_conn_send_message(conn, hdr->corr_id, NS_OPCODE_SS_REGISTER, NS_FLAG_RESP | NS_FLAG_ERROR,
+                             (ProtobufCMessage *)&resp);
+        return;
+    }
+    uint64_t server_id = req->server_id;
+    NS_LOG_INFO(runtime->logger,
+                "Storage server register request from %s:%u server_id=%llu files=%zu",
+                conn->peer_addr[0] ? conn->peer_addr : "unknown", conn->peer_port,
+                (unsigned long long)req->server_id, (size_t)req->n_files);
+    pthread_rwlock_wrlock(&runtime->state_lock);
+    NsServer *server = NULL;
+    if (server_id != 0) {
+        server = ns_state_get_server_by_id(runtime->state, server_id);
+    }
+    if (!server) {
+        server_id = runtime->state->next_server_id;
+        server = ns_state_add_server(runtime->state, server_id, req->ss_client_addr,
+                                     req->ss_client_port, req->ss_control_addr,
+                                     req->ss_control_port);
+        NS_LOG_INFO(runtime->logger, "Assigning new server_id=%llu", (unsigned long long)server_id);
+    }
+    pthread_rwlock_unlock(&runtime->state_lock);
+    if (!server) {
+        ns_status_set(&status, NULL, 0, NS_ERR_INTERNAL, "Failed to register server");
+        ns_conn_send_message(conn, hdr->corr_id, NS_OPCODE_SS_REGISTER, NS_FLAG_RESP | NS_FLAG_ERROR,
+                             (ProtobufCMessage *)&resp);
+        nfs__ss_register_req__free_unpacked(req, NULL);
+        return;
+    }
+    if (req->server_id == 0) {
+        NsJournalEntry entry = {0};
+        entry.op = NS_JOURNAL_OP_REGISTER_SERVER;
+        entry.data.register_server.server_id = server_id;
+        snprintf(entry.data.register_server.client_addr, sizeof(entry.data.register_server.client_addr), "%s",
+                 req->ss_client_addr ? req->ss_client_addr : "");
+        entry.data.register_server.client_port = req->ss_client_port;
+        snprintf(entry.data.register_server.control_addr, sizeof(entry.data.register_server.control_addr), "%s",
+                 req->ss_control_addr ? req->ss_control_addr : "");
+        entry.data.register_server.control_port = req->ss_control_port;
+        ns_persist_append_entry(runtime->persist, &entry);
+    }
+    conn->u.ss.server_id = server_id;
+    conn->u.ss.registered = true;
+    ns_runtime_add_server_conn(runtime, server_id, conn);
+    resp.assigned_server_id = server_id;
+    ns_conn_send_message(conn, hdr->corr_id, NS_OPCODE_SS_REGISTER, NS_FLAG_RESP,
+                         (ProtobufCMessage *)&resp);
+    NS_LOG_INFO(runtime->logger, "Storage server %s:%u registered as %llu",
+                conn->peer_addr, conn->peer_port, (unsigned long long)server_id);
+    nfs__ss_register_req__free_unpacked(req, NULL);
+    ns_request_ss_list_files(runtime, conn, server_id);
+}
+
+static void ns_handle_ss_heartbeat(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    if (conn->u.ss.server_id == 0) {
+        return;
+    }
+    Nfs__SsHeartbeat *hb = NULL;
+    if (payload && hdr->payload_len > 0) {
+        hb = nfs__ss_heartbeat__unpack(NULL, hdr->payload_len, payload);
+    }
+    pthread_mutex_lock(&runtime->servers_mu);
+    NsServerConnInfo *node = ns_runtime_find_server(runtime, conn->u.ss.server_id);
+    if (node) {
+        node->last_heartbeat = ns_now_seconds();
+    }
+    pthread_mutex_unlock(&runtime->servers_mu);
+    if (hb) {
+        nfs__ss_heartbeat__free_unpacked(hb, NULL);
+    }
+    Nfs__SsHeartbeatResp resp = NFS__SS_HEARTBEAT_RESP__INIT;
+    Nfs__Status status;
+    ns_status_ok(&status);
+    resp.status = &status;
+    ns_conn_send_message(conn, hdr->corr_id, NS_OPCODE_SS_HEARTBEAT, NS_FLAG_RESP,
+                         (ProtobufCMessage *)&resp);
+}
+
+static void ns_handle_ss_file_update(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    if (!payload || hdr->payload_len == 0) {
+        return;
+    }
+    Nfs__SsFileUpdateNotify *notify =
+        nfs__ss_file_update_notify__unpack(NULL, hdr->payload_len, payload);
+    if (!notify) {
+        return;
+    }
+    if (notify->summary) {
+        pthread_rwlock_wrlock(&runtime->state_lock);
+        NsFile *file = ns_state_get_file_by_id(runtime->state, notify->file_id);
+        if (file) {
+            file->summary.size_bytes = notify->summary->size_bytes;
+            file->summary.word_count = notify->summary->word_count;
+            file->summary.char_count = notify->summary->char_count;
+            file->summary.created_unix = notify->summary->created_unix;
+            file->summary.updated_unix = notify->summary->updated_unix;
+            file->summary.last_access_unix = notify->summary->last_access_unix;
+            file->summary.version = notify->summary->version;
+        }
+        pthread_rwlock_unlock(&runtime->state_lock);
+    }
+    Nfs__SsFileUpdateNotifyResp resp = NFS__SS_FILE_UPDATE_NOTIFY_RESP__INIT;
+    Nfs__Status status;
+    ns_status_ok(&status);
+    resp.status = &status;
+    ns_conn_send_message(conn, hdr->corr_id, NS_OPCODE_SS_FILE_UPDATE_NOTIFY, NS_FLAG_RESP,
+                         (ProtobufCMessage *)&resp);
+    nfs__ss_file_update_notify__free_unpacked(notify, NULL);
+}
+
+static void ns_handle_ss_list_files_resp(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    if (!payload || hdr->payload_len == 0) {
+        return;
+    }
+    Nfs__SsListFilesResp *resp = nfs__ss_list_files_resp__unpack(NULL, hdr->payload_len, payload);
+    if (!resp) {
+        return;
+    }
+    if (!resp->status || resp->status->error_code != NS_ERR_OK) {
+        NS_LOG_WARN(runtime->logger, "SS list files error: %s",
+                    resp->status && resp->status->error_message ? resp->status->error_message : "unknown");
+        nfs__ss_list_files_resp__free_unpacked(resp, NULL);
+        return;
+    }
+    pthread_rwlock_wrlock(&runtime->state_lock);
+    for (size_t i = 0; i < resp->n_files; ++i) {
+        Nfs__FileSummary *summary = resp->files[i];
+        if (!summary || !summary->filename) {
+            continue;
+        }
+        NsUser *owner = NULL;
+        if (summary->owner && *summary->owner) {
+            owner = ns_state_get_user_by_name(runtime->state, summary->owner);
+            if (!owner) {
+                owner = ns_state_add_user(runtime->state, runtime->state->next_user_id, summary->owner);
+            }
+        }
+        NsFile *file = ns_state_get_file_by_id(runtime->state, summary->file_id);
+        if (!file) {
+            uint64_t owner_id = owner ? owner->user_id : 0;
+            const char *owner_name = owner ? owner->username : summary->owner;
+            file = ns_state_add_file(runtime->state, summary->file_id, summary->filename, owner_id,
+                                     owner_name ? owner_name : "", conn->u.ss.server_id);
+        }
+        if (file) {
+            file->primary_server_id = conn->u.ss.server_id;
+            ns_apply_summary_to_file(file, summary);
+        }
+    }
+    pthread_rwlock_unlock(&runtime->state_lock);
+    nfs__ss_list_files_resp__free_unpacked(resp, NULL);
+}
+
+static void ns_handle_ss_create_resp(NsRuntime *runtime, const NsFrameHeader *hdr, const uint8_t *payload) {
+    Nfs__SsCreateResp *resp = NULL;
+    if (payload && hdr->payload_len > 0) {
+        resp = nfs__ss_create_resp__unpack(NULL, hdr->payload_len, payload);
+    }
+    uint32_t code = NS_ERR_INTERNAL;
+    const char *msg = "Invalid response";
+    if (resp && resp->status) {
+        code = resp->status->error_code;
+        msg = resp->status->error_message ? resp->status->error_message : "";
+    }
+    ns_pending_complete(runtime, hdr, code, msg);
+    if (resp) {
+        nfs__ss_create_resp__free_unpacked(resp, NULL);
+    }
+}
+
+static void ns_handle_ss_delete_resp(NsRuntime *runtime, const NsFrameHeader *hdr, const uint8_t *payload) {
+    Nfs__SsDeleteResp *resp = NULL;
+    if (payload && hdr->payload_len > 0) {
+        resp = nfs__ss_delete_resp__unpack(NULL, hdr->payload_len, payload);
+    }
+    uint32_t code = NS_ERR_INTERNAL;
+    const char *msg = "Invalid response";
+    if (resp && resp->status) {
+        code = resp->status->error_code;
+        msg = resp->status->error_message ? resp->status->error_message : "";
+    }
+    ns_pending_complete(runtime, hdr, code, msg);
+    if (resp) {
+        nfs__ss_delete_resp__free_unpacked(resp, NULL);
+    }
+}
+
+static void ns_handle_ss_file_metadata_resp(NsRuntime *runtime, const NsFrameHeader *hdr,
+                                            const uint8_t *payload) {
+    Nfs__SsFileMetadataResp *resp = NULL;
+    if (payload && hdr->payload_len > 0) {
+        resp = nfs__ss_file_metadata_resp__unpack(NULL, hdr->payload_len, payload);
+    }
+    NsPendingRequest *node = ns_pending_remove(runtime, hdr->corr_id);
+    NsRpcResult *rpc = node ? node->result : NULL;
+    uint32_t code = NS_ERR_INTERNAL;
+    const char *msg = "Metadata error";
+    if (resp && resp->status) {
+        code = resp->status->error_code;
+        msg = resp->status->error_message ? resp->status->error_message : "";
+    } else if (!resp) {
+        msg = "Malformed response";
+    }
+    if (code == NS_ERR_OK && resp && resp->summary) {
+        pthread_rwlock_wrlock(&runtime->state_lock);
+        NsFile *file = NULL;
+        if (rpc && rpc->file_target && rpc->file_target->file_id == resp->summary->file_id) {
+            file = rpc->file_target;
+        } else {
+            file = ns_state_get_file_by_id(runtime->state, resp->summary->file_id);
+        }
+        if (file) {
+            ns_apply_summary_to_file(file, resp->summary);
+        }
+        pthread_rwlock_unlock(&runtime->state_lock);
+    }
+    if (rpc) {
+        ns_rpc_result_complete(rpc, code, msg);
+    }
+    if (node) {
+        free(node);
+    }
+    if (resp) {
+        nfs__ss_file_metadata_resp__free_unpacked(resp, NULL);
+    }
+}
+
+static void ns_handle_ss_fetch_chunk(NsRuntime *runtime, const NsFrameHeader *hdr, const uint8_t *payload) {
+    if (!payload || hdr->payload_len == 0) {
+        return;
+    }
+    Nfs__SsFetchChunk *chunk = nfs__ss_fetch_chunk__unpack(NULL, hdr->payload_len, payload);
+    if (!chunk) {
+        return;
+    }
+    if (chunk->data.len > 0) {
+        ns_exec_ctx_append(runtime, hdr->corr_id, chunk->data.data, chunk->data.len);
+    }
+    nfs__ss_fetch_chunk__free_unpacked(chunk, NULL);
+}
+
+static void ns_send_exec_error(NsExecContext *ctx, const NsFrameHeader *hdr, const char *message) {
+    if (!ctx || !ctx->client_conn) {
+        return;
+    }
+    Nfs__ExecResp resp = NFS__EXEC_RESP__INIT;
+    Nfs__Status status;
+    ns_status_set(&status, NULL, 0, NS_ERR_EXECUTION_FAILED, message ? message : "Execution failed");
+    resp.status = &status;
+    ns_conn_send_message(ctx->client_conn, hdr ? hdr->corr_id : ctx->corr_id, NS_OPCODE_EXECUTE,
+                         NS_FLAG_RESP | NS_FLAG_ERROR, (ProtobufCMessage *)&resp);
+}
+
+static void ns_handle_ss_fetch_done(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    Nfs__SsFetchDone *done = NULL;
+    if (payload && hdr->payload_len > 0) {
+        done = nfs__ss_fetch_done__unpack(NULL, hdr->payload_len, payload);
+    }
+    NsExecContext *ctx = ns_exec_ctx_pop(runtime, hdr->corr_id);
+    if (!ctx) {
+        if (done) {
+            nfs__ss_fetch_done__free_unpacked(done, NULL);
+        }
+        return;
+    }
+    if (!ctx->client_conn) {
+        ns_exec_ctx_free(ctx);
+        if (done) {
+            nfs__ss_fetch_done__free_unpacked(done, NULL);
+        }
+        return;
+    }
+    uint32_t code = NS_ERR_INTERNAL;
+    const char *msg = "Invalid fetch response";
+    if (done && done->status) {
+        code = done->status->error_code;
+        msg = done->status->error_message ? done->status->error_message : "";
+    }
+    if (!done || !done->status || code != NS_ERR_OK) {
+        ns_send_exec_error(ctx, hdr, msg);
+        ns_exec_ctx_free(ctx);
+        if (done) {
+            nfs__ss_fetch_done__free_unpacked(done, NULL);
+        }
+        return;
+    }
+    uint8_t *stdout_data = NULL;
+    uint8_t *stderr_data = NULL;
+    size_t stdout_len = 0;
+    size_t stderr_len = 0;
+    int exit_code = -1;
+    char err_msg[256];
+    if (ns_run_exec_script(runtime, ctx->data, ctx->len, &stdout_data, &stdout_len,
+                           &stderr_data, &stderr_len, &exit_code, err_msg, sizeof(err_msg)) != 0) {
+        ns_send_exec_error(ctx, hdr, err_msg);
+        ns_exec_ctx_free(ctx);
+        if (done) {
+            nfs__ss_fetch_done__free_unpacked(done, NULL);
+        }
+        free(stdout_data);
+        free(stderr_data);
+        return;
+    }
+    Nfs__ExecResp resp = NFS__EXEC_RESP__INIT;
+    Nfs__Status status;
+    ns_status_ok(&status);
+    resp.status = &status;
+    resp.stdout.data = stdout_data;
+    resp.stdout.len = stdout_len;
+    resp.stderr.data = stderr_data;
+    resp.stderr.len = stderr_len;
+    resp.exit_code = exit_code;
+    ns_conn_send_message(ctx->client_conn, hdr->corr_id, NS_OPCODE_EXECUTE, NS_FLAG_RESP,
+                         (ProtobufCMessage *)&resp);
+    free(stdout_data);
+    free(stderr_data);
+    ns_exec_ctx_free(ctx);
+    if (done) {
+        nfs__ss_fetch_done__free_unpacked(done, NULL);
+    }
+}
+
+static int ns_handle_ss_frame(NsConn *conn, const NsFrameHeader *hdr, const uint8_t *payload) {
+    NsRuntime *runtime = NS_RUNTIME_FROM_CONN(conn);
+    switch (hdr->opcode) {
+    case NS_OPCODE_SS_REGISTER:
+        ns_handle_ss_register(conn, hdr, payload);
+        break;
+    case NS_OPCODE_SS_HEARTBEAT:
+        ns_handle_ss_heartbeat(conn, hdr, payload);
+        break;
+    case NS_OPCODE_SS_FILE_UPDATE_NOTIFY:
+        ns_handle_ss_file_update(conn, hdr, payload);
+        break;
+    case NS_OPCODE_SS_CREATE:
+        ns_handle_ss_create_resp(runtime, hdr, payload);
+        break;
+    case NS_OPCODE_SS_DELETE:
+        ns_handle_ss_delete_resp(runtime, hdr, payload);
+        break;
+    case NS_OPCODE_SS_LIST_FILES:
+        ns_handle_ss_list_files_resp(conn, hdr, payload);
+        break;
+    case NS_OPCODE_SS_FILE_METADATA_RESP:
+        ns_handle_ss_file_metadata_resp(runtime, hdr, payload);
+        break;
+    case NS_OPCODE_SS_FETCH_FILE:
+        if (hdr->flags & NS_FLAG_MORE) {
+            ns_handle_ss_fetch_chunk(runtime, hdr, payload);
+        } else {
+            ns_handle_ss_fetch_done(conn, hdr, payload);
+        }
+        break;
+    default:
+        NS_LOG_WARN(runtime->logger, "Unhandled SS opcode 0x%04x", hdr->opcode);
+        break;
+    }
+    return 0;
+}
+static int ns_accept_connection(int listen_fd, NsConnType type, NsRuntime *runtime, NsWorkerPool *pool) {
+    while (true) {
+        struct sockaddr_in addr;
+        socklen_t len = sizeof(addr);
+        int fd = accept(listen_fd, (struct sockaddr *)&addr, &len);
+        if (fd < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return 0;
+            }
+            NS_LOG_ERROR(runtime->logger, "accept failed: %s", strerror(errno));
+            return -1;
+        }
+        if (ns_set_nonblocking(fd) != 0) {
+            close(fd);
+            continue;
+        }
+        NsConn *conn = ns_conn_create(fd, type);
+        if (!conn) {
+            close(fd);
+            continue;
+        }
+        inet_ntop(AF_INET, &addr.sin_addr, conn->peer_addr, sizeof(conn->peer_addr));
+        conn->peer_port = ntohs(addr.sin_port);
+        NS_LOG_INFO(runtime->logger, "Accepted %s connection from %s:%u (fd=%d)",
+                    type == NS_CONN_CLIENT ? "client" : "storage server",
+                    conn->peer_addr, conn->peer_port, fd);
+        if (ns_worker_pool_add_conn(pool, conn) != 0) {
+            NS_LOG_WARN(runtime->logger, "Dropping connection, no worker available");
+            ns_conn_destroy(conn);
+            return -1;
+        }
+    }
+}
+
+static void *ns_acceptor_main(void *arg) {
+    NsRuntime *runtime = arg;
+    struct pollfd fds[2];
+    while (!runtime->shutting_down) {
+        int nfds = 0;
+        if (runtime->client_listen_fd >= 0) {
+            fds[nfds].fd = runtime->client_listen_fd;
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
+        }
+        if (runtime->ss_listen_fd >= 0) {
+            fds[nfds].fd = runtime->ss_listen_fd;
+            fds[nfds].events = POLLIN;
+            fds[nfds].revents = 0;
+            nfds++;
+        }
+        if (nfds == 0) {
+            break;
+        }
+        int rc = poll(fds, nfds, 500);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (rc == 0) {
+            continue;
+        }
+        int idx = 0;
+        if (runtime->client_listen_fd >= 0) {
+            if (fds[idx].revents & POLLIN) {
+                ns_accept_connection(runtime->client_listen_fd, NS_CONN_CLIENT, runtime,
+                                     &runtime->client_pool);
+            }
+            idx++;
+        }
+        if (runtime->ss_listen_fd >= 0) {
+            if (fds[idx].revents & POLLIN) {
+                ns_accept_connection(runtime->ss_listen_fd, NS_CONN_SS, runtime,
+                                     &runtime->ss_pool);
+            }
+        }
+    }
+    return NULL;
+}
+
+int ns_runtime_start(NsRuntime **runtime_out, NsConfig *cfg, NsLogger *logger,
+                     NsState *state, NsPersistCtx *persist) {
+    if (!runtime_out || !cfg || !logger || !state) {
+        return -1;
+    }
+    NsRuntime *runtime = calloc(1, sizeof(*runtime));
+    if (!runtime) {
+        return -1;
+    }
+    runtime->config = cfg;
+    runtime->logger = logger;
+    runtime->state = state;
+    runtime->persist = persist;
+    if (pthread_rwlock_init(&runtime->state_lock, NULL) != 0) {
+        free(runtime);
+        return -1;
+    }
+    if (pthread_mutex_init(&runtime->servers_mu, NULL) != 0) {
+        pthread_rwlock_destroy(&runtime->state_lock);
+        free(runtime);
+        return -1;
+    }
+    if (pthread_mutex_init(&runtime->pending_mu, NULL) != 0) {
+        pthread_mutex_destroy(&runtime->servers_mu);
+        pthread_rwlock_destroy(&runtime->state_lock);
+        free(runtime);
+        return -1;
+    }
+    if (pthread_mutex_init(&runtime->exec_mu, NULL) != 0) {
+        pthread_mutex_destroy(&runtime->pending_mu);
+        pthread_mutex_destroy(&runtime->servers_mu);
+        pthread_rwlock_destroy(&runtime->state_lock);
+        free(runtime);
+        return -1;
+    }
+    runtime->servers = NULL;
+    runtime->pending_head = NULL;
+    runtime->exec_head = NULL;
+    runtime->client_listen_fd = ns_create_listener(cfg->client_port);
+    if (runtime->client_listen_fd < 0) {
+        NS_LOG_ERROR(logger, "Failed to bind client listener on port %u", cfg->client_port);
+        pthread_mutex_destroy(&runtime->exec_mu);
+        pthread_mutex_destroy(&runtime->pending_mu);
+        pthread_mutex_destroy(&runtime->servers_mu);
+        pthread_rwlock_destroy(&runtime->state_lock);
+        free(runtime);
+        return -1;
+    }
+    runtime->ss_listen_fd = ns_create_listener(cfg->ss_port);
+    if (runtime->ss_listen_fd < 0) {
+        NS_LOG_ERROR(logger, "Failed to bind SS listener on port %u", cfg->ss_port);
+        close(runtime->client_listen_fd);
+        pthread_mutex_destroy(&runtime->exec_mu);
+        pthread_mutex_destroy(&runtime->pending_mu);
+        pthread_mutex_destroy(&runtime->servers_mu);
+        pthread_rwlock_destroy(&runtime->state_lock);
+        free(runtime);
+        return -1;
+    }
+    if (ns_worker_pool_init(&runtime->client_pool, runtime, NS_CONN_CLIENT, NS_CLIENT_WORKERS) != 0) {
+        NS_LOG_ERROR(logger, "Failed to start client worker pool");
+        close(runtime->client_listen_fd);
+        close(runtime->ss_listen_fd);
+        pthread_mutex_destroy(&runtime->exec_mu);
+        pthread_mutex_destroy(&runtime->pending_mu);
+        pthread_mutex_destroy(&runtime->servers_mu);
+        pthread_rwlock_destroy(&runtime->state_lock);
+        free(runtime);
+        return -1;
+    }
+    if (ns_worker_pool_init(&runtime->ss_pool, runtime, NS_CONN_SS, NS_SS_WORKERS) != 0) {
+        NS_LOG_ERROR(logger, "Failed to start SS worker pool");
+        ns_worker_pool_shutdown(&runtime->client_pool);
+        close(runtime->client_listen_fd);
+        close(runtime->ss_listen_fd);
+        pthread_mutex_destroy(&runtime->exec_mu);
+        pthread_mutex_destroy(&runtime->pending_mu);
+        pthread_mutex_destroy(&runtime->servers_mu);
+        pthread_rwlock_destroy(&runtime->state_lock);
+        free(runtime);
+        return -1;
+    }
+    runtime->acceptor_running = pthread_create(&runtime->acceptor_thread, NULL, ns_acceptor_main, runtime) == 0;
+    if (!runtime->acceptor_running) {
+        NS_LOG_ERROR(logger, "Failed to start acceptor thread");
+        ns_worker_pool_shutdown(&runtime->ss_pool);
+        ns_worker_pool_shutdown(&runtime->client_pool);
+        close(runtime->client_listen_fd);
+        close(runtime->ss_listen_fd);
+        pthread_mutex_destroy(&runtime->exec_mu);
+        pthread_mutex_destroy(&runtime->pending_mu);
+        pthread_mutex_destroy(&runtime->servers_mu);
+        pthread_rwlock_destroy(&runtime->state_lock);
+        free(runtime);
+        return -1;
+    }
+    *runtime_out = runtime;
+    return 0;
+}
+
+void ns_runtime_stop(NsRuntime *runtime) {
+    if (!runtime) {
+        return;
+    }
+    runtime->shutting_down = true;
+    if (runtime->client_listen_fd >= 0) {
+        close(runtime->client_listen_fd);
+        runtime->client_listen_fd = -1;
+    }
+    if (runtime->ss_listen_fd >= 0) {
+        close(runtime->ss_listen_fd);
+        runtime->ss_listen_fd = -1;
+    }
+    if (runtime->acceptor_running) {
+        pthread_join(runtime->acceptor_thread, NULL);
+        runtime->acceptor_running = false;
+    }
+    ns_worker_pool_shutdown(&runtime->client_pool);
+    ns_worker_pool_shutdown(&runtime->ss_pool);
+    NsServerConnInfo *srv = runtime->servers;
+    while (srv) {
+        NsServerConnInfo *next = srv->next;
+        free(srv);
+        srv = next;
+    }
+    NsPendingRequest *pending = runtime->pending_head;
+    while (pending) {
+        NsPendingRequest *next = pending->next;
+        free(pending);
+        pending = next;
+    }
+    pthread_mutex_lock(&runtime->exec_mu);
+    NsExecContext *exec = runtime->exec_head;
+    runtime->exec_head = NULL;
+    pthread_mutex_unlock(&runtime->exec_mu);
+    while (exec) {
+        NsExecContext *next = exec->next;
+        ns_exec_ctx_free(exec);
+        exec = next;
+    }
+    pthread_mutex_destroy(&runtime->pending_mu);
+    pthread_mutex_destroy(&runtime->servers_mu);
+    pthread_mutex_destroy(&runtime->exec_mu);
+    pthread_rwlock_destroy(&runtime->state_lock);
+    free(runtime);
+}

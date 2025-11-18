@@ -1,0 +1,43 @@
+syntax = "proto3";
+package ns;
+
+import "nfs.proto";
+
+message PersistentUser {
+  uint64 user_id = 1;
+  string username = 2;
+}
+
+message PersistentFile {
+  uint64 file_id = 1;
+  string filename = 2;
+  uint64 owner_user_id = 3;
+  uint64 primary_server_id = 4;
+  repeated uint64 replica_server_ids = 5;
+  nfs.FileSummary summary = 6;
+}
+
+message PersistentAccess {
+  uint64 file_id = 1;
+  uint64 user_id = 2;
+  bool can_write = 3;
+}
+
+message PersistentServer {
+  uint64 server_id = 1;
+  string ss_client_addr = 2;
+  uint32 ss_client_port = 3;
+  string ss_control_addr = 4;
+  uint32 ss_control_port = 5;
+}
+
+message NsPersistentState {
+  uint64 next_user_id = 1;
+  uint64 next_file_id = 2;
+  uint64 next_ticket_id = 3;
+  uint64 next_server_id = 4;
+  repeated PersistentUser users = 5;
+  repeated PersistentFile files = 6;
+  repeated PersistentAccess acls = 7;
+  repeated PersistentServer servers = 8;
+}

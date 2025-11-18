@@ -11,7 +11,9 @@
   * NS for SS (control): `0.0.0.0:7001`
   * SS-Client: `0.0.0.0:7200`
   * SS-Control: `0.0.0.0:7201`
-* **Security model**: Identities are “basic id” (username/user_id for Clients; server_id for SS) plus **JWT tickets** for Client→SS and SS→SS (replication) data operations.
+* **Security model**: Identities are “basic id” (username/user_id for Clients; server_id for SS) plus short-lived **tickets**
+  issued by the NS for Client→SS and SS→SS data operations. Tickets embed the destination server, operation, file_id,
+  user_id and expiry; they are opaque to Clients but validated by SS.
 
 ---
 
@@ -25,14 +27,13 @@ All application messages are framed as:
 | --------------------- | ---: | ----------------------------------------------- |
 | Magic                 |    4 | ASCII `NFS1` = `0x31 0x53 0x46 0x4E`            |
 | Version               |    1 | Protocol version = `0x01`                       |
-| HeaderLen             |    1 | **= 34** for this version                       |
+| HeaderLen             |    1 | **= 30** for this version                       |
 | Opcode                |    2 | See §2                                          |
 | Flags                 |    2 | Bitfield (below)                                |
 | CorrId                |   16 | UUIDv4 (128-bit). End-to-end **Correlation ID** |
 | PayloadLen            |    4 | uint32 length in bytes                          |
-| CRC32C                |    4 | Castagnoli on **payload** only                  |
 
-> **Header size is 34 bytes** exactly.
+> **Header size is 30 bytes** exactly.
 
 **Flags (bitmask)**
 
@@ -66,7 +67,7 @@ Opcode space is partitioned:
 | `0x0001–0x00FF` | **Client ⇄ NS** | Accounts, catalog, ACLs, tickets, exec                        |
 | `0x0100–0x01FF` | **NS ⇄ SS**     | Registration, control, file lifecycle, metadata, replication  |
 | `0x0200–0x02FF` | **Client ⇄ SS** | Read/Write/Stream/Undo/Checkpoints data plane                 |
-| `0x0300–0x03FF` | **SS ⇄ SS**     | Replication (uses JWT “sync” tickets) over the SS-Client port |
+| `0x0300–0x03FF` | **SS ⇄ SS**     | Replication (uses SYNC tickets) over the SS-Client port       |
 
 ### 2.1 Assigned opcodes
 
@@ -143,18 +144,21 @@ Opcode space is partitioned:
   * accept requests until the 30-min window ends; after that, reject new requests,
   * **disconnect after all in-flight correlation IDs complete**, or immediately on `OP_DISCONNECT` / `F_STOP`.
 
-### 3.2 Tickets (JWT) for data plane & replication
+### 3.2 Tickets for data plane & replication
 
-* NS issues **JWT** (RS256 recommended keying, but transport is plaintext). Claims:
+* NS issues **protobuf `Ticket` structs** (no JWT). Fields (all must be populated; use `0` when a numeric value is unknown):
 
-  * `iss` = NS identifier
-  * `uid` = user_id                      *(replaces prior `sid`)*
-  * `aud` = `SS:<server_id>`             (target SS)
-  * `jti`, `iat`, `exp` ≤ **60s**
-  * `op` ∈ { `READ` | `WRITE` | `STREAM` | `UNDO` | `CHECKPOINT_*` | `SYNC` }
-  * `file_id` (primary identifier)
-  * `permissions` (R/W) as applicable
-* SS must validate signature & expiry; for **SS→SS** sync, the **Replica SS** uses the `SYNC` ticket to contact the **Primary SS** over its SS-Client listener.
+  * `server_addr` / `server_port`: target SS-Client listener for the op (client-facing tickets only).
+  * `server_id`: authoritative SS id expected to service the ticket.
+  * `file_id`: primary key for the file.
+  * `user_id`: who requested the ticket (0 for NS-internal replication).
+  * `version`: file version observed when the ticket was issued (used for optimistic locking; `0` if not known).
+  * `op`: literal operation string ∈ { `READ`, `WRITE`, `STREAM`, `UNDO`, `CHECKPOINT_*`, `SYNC` }.
+  * `expires_unix`: absolute UNIX seconds, NS ensures ≤ 60 s lifetime.
+* Clients send the entire serialized `Ticket` to the SS alongside any op-specific parameters.
+* SS validates `file_id`, `server_id`, `op`, and `expires_unix` against its own `server_id` and wall clock — no crypto.
+* For **SS→SS** sync, the NS hands a `Ticket` with `op=SYNC`, `server_addr` of the **Primary**, and `user_id=0`; the
+  Replica uses it to open SS-Client→Primary and stream data.
 
 ---
 
@@ -172,7 +176,7 @@ Opcode space is partitioned:
 
 * Owner always has R/W.
 * `ADDACCESS -R` adds read; `-W` adds write (and read). `REMACCESS` removes all.
-* NS enforces ACLs for control plane; SS authorizes data plane via JWT claims (`uid`, `op`).
+* NS enforces ACLs for control plane; SS authorizes data plane via ticket fields (`user_id`, `op`, `expires_unix`).
 
 ---
 
@@ -210,7 +214,7 @@ Every response payload includes `{error_code:uint32, error_message:string?}` as 
 
 ## 7) Socket Roles & State Machines
 
-> Transport is raw **TCP** (no TLS). Keepalives optional.
+> Transport is raw **TCP** (no TLS). Keepalives are supported but not mandated.
 
 ### 7.1 Client ⇄ NS (persistent control channel)
 
@@ -218,7 +222,7 @@ States: `CONNECTED → LOGGED_IN → READY → CLOSING`
 
 Transitions:
 
-1. Client connects; optionally `OP_REGISTER`.
+1. Client connects; it may issue `OP_REGISTER`.
 2. `OP_LOGIN{username}` → NS authenticates & binds connection to `user_id`.
 3. Client issues control ops: `VIEW/INFO/CREATE/DELETE/ACL/TICKETS/EXEC/…`.
 4. Client may send `OP_DISCONNECT` or header with `F_STOP`. NS also ends session when **30 min** have elapsed and all in-flight CorrIds complete.
@@ -239,7 +243,8 @@ Transitions:
 
 ## 8) Protobuf Schemas (authoritative)
 
-> **All fields required unless marked optional.** Unknown fields must be ignored (protobuf v3 forward-compatibility).
+> **All fields are required.** Even when a value is “unknown” (e.g., version hints), the field must be present (use
+> sentinel values such as `0`). Unknown fields must still be ignored (protobuf v3 forward-compatibility).
 
 ### 8.1 Common
 
@@ -255,11 +260,14 @@ message Status {
 }
 
 message Ticket {
-  string jwt = 1;
-  string server_addr = 2;
-  uint32 server_port = 3;   // SS-Client port
-  uint64 file_id = 4;
-  uint64 version = 5;       // optional for reads; may be 0 if not set
+  string server_addr = 1;   // always provided, even for replica tickets
+  uint32 server_port = 2;   // always provided
+  uint64 file_id = 3;
+  uint64 user_id = 4;
+  uint64 server_id = 5;
+  uint64 version = 6;       // use 0 if caller has no optimistic-lock hint
+  uint64 expires_unix = 7;  // unix seconds, <= 60s lifetime
+  string operation = 8;     // literal (READ/WRITE/...)
 }
 
 message FileSummary {
@@ -338,7 +346,7 @@ message CheckpointTicketResp { Status status = 1; Ticket ticket = 2; }
 
 ```protobuf
 message SsRegisterReq {
-  optional uint64 server_id = 1;      // 0 or omitted if new
+  uint64 server_id = 1;               // set to 0 if requesting a new assignment
   string ss_client_addr = 2;          // host/IP for clients or replicas
   uint32 ss_client_port = 3;
   string ss_control_addr = 4;         // host/IP for NS control
@@ -397,18 +405,17 @@ message SsSyncResult {
 }
 ```
 
-### 8.4 Client ⇄ SS (data plane; **file_id only**)
+### 8.4 Client ⇄ SS (data plane; **ticket-driven**)
 
 ```protobuf
-message ClientReadReq { string jwt = 1; uint64 file_id = 2; }
+message ClientReadReq { Ticket ticket = 1; }
 message ReadChunk { bytes data = 1; }
 message ReadDone { Status status = 1; uint64 version = 2; }
 
 message ClientWriteBeginReq {
-  string jwt = 1;
-  uint64 file_id = 2;
-  uint32 sentence_number = 3;
-  uint64 expected_version = 4; // may be 0 if client doesn't care
+  Ticket ticket = 1;
+  uint32 sentence_number = 2;
+  uint64 expected_version = 3; // may be 0 if client doesn't care
 }
 message ClientWriteBeginResp { Status status = 1; } // no write_session_id
 
@@ -421,25 +428,25 @@ message ClientWriteApplyResp { Status status = 1; }
 message ClientWriteCommitReq {} // same CorrId as Begin/Apply
 message ClientWriteCommitResp { Status status = 1; uint64 new_version = 2; } // no reindex_map
 
-message ClientStreamReq { string jwt = 1; uint64 file_id = 2; }
+message ClientStreamReq { Ticket ticket = 1; }
 message ClientStreamWord { string word = 1; }  // one every 100 ms
 message ClientStreamDone { Status status = 1; uint64 version = 2; }
 
-message ClientUndoReq { string jwt = 1; uint64 file_id = 2; }
+message ClientUndoReq { Ticket ticket = 1; }
 message ClientUndoResp { Status status = 1; uint64 new_version = 2; }
 
 // Checkpoints
-message ClientCheckpointCreateReq { string jwt = 1; uint64 file_id = 2; string tag = 3; }
+message ClientCheckpointCreateReq { Ticket ticket = 1; string tag = 2; }
 message ClientCheckpointCreateResp { Status status = 1; uint64 version = 2; }
 
-message ClientCheckpointViewReq { string jwt = 1; uint64 file_id = 2; string tag = 3; }
+message ClientCheckpointViewReq { Ticket ticket = 1; string tag = 2; }
 message ClientCheckpointViewChunk { bytes data = 1; }
 message ClientCheckpointViewDone { Status status = 1; uint64 version = 2; }
 
-message ClientCheckpointRevertReq { string jwt = 1; uint64 file_id = 2; string tag = 3; }
+message ClientCheckpointRevertReq { Ticket ticket = 1; string tag = 2; }
 message ClientCheckpointRevertResp { Status status = 1; uint64 new_version = 2; }
 
-message ClientCheckpointListReq { string jwt = 1; uint64 file_id = 2; }
+message ClientCheckpointListReq { Ticket ticket = 1; }
 message ClientCheckpointListResp { Status status = 1; repeated string tags = 2; }
 ```
 
@@ -448,7 +455,7 @@ message ClientCheckpointListResp { Status status = 1; repeated string tags = 2; 
 ```protobuf
 // Replica SS uses the sync ticket to pull from Primary SS.
 // The Primary SS treats this exactly like a READ by another "client SS".
-message SsSyncPullReq { string jwt = 1; uint64 file_id = 2; }
+message SsSyncPullReq { Ticket ticket = 1; }
 // First response frame (F_RESP|F_MORE) carries metadata for the file
 message SsSyncPullMeta { FileSummary summary = 1; }
 // Zero or more chunk frames (F_RESP|F_MORE) carry file bytes
@@ -486,8 +493,8 @@ message SsSyncPullDone { Status status = 1; uint64 version = 2; }
 ### 9.4 Read
 
 1. Client→NS `OP_READ_TICKET{filename}`
-2. NS→Client `Ticket{jwt, addr, port, file_id, version}`
-3. Client→SS `OP_CLIENT_READ{jwt, file_id}` on a **new TCP**
+2. NS→Client `Ticket{file_id, operation=READ, server_addr, server_port, version}`
+3. Client→SS `OP_CLIENT_READ{ticket}` on a **new TCP**
 4. SS streams `ReadChunk*` then `ReadDone` and **closes**.
 
 ### 9.5 Stream
@@ -497,7 +504,7 @@ Same as READ but opcode `OP_CLIENT_STREAM`; SS sends `ClientStreamWord` every **
 ### 9.6 Write (sentence-locked; word-level updates; **CorrId drives the session**)
 
 1. Client→NS `OP_WRITE_TICKET{filename, sentence_number}`
-2. Client→SS: **new TCP**, send `OP_CLIENT_WRITE_BEGIN{jwt, file_id, sentence_number, expected_version}`
+2. Client→SS: **new TCP**, send `OP_CLIENT_WRITE_BEGIN{ticket, sentence_number, expected_version}`
 3. For each CLI line `"<word_index> <content>"` send `OP_CLIENT_WRITE_APPLY`
 
    * **Use the SAME header CorrId** for Begin, all Apply, and Commit frames.
@@ -506,7 +513,7 @@ Same as READ but opcode `OP_CLIENT_STREAM`; SS sends `ClientStreamWord` every **
 
 ### 9.7 Undo
 
-* `UNDO <filename>` → Client→NS `OP_UNDO_TICKET`; Client→SS `OP_CLIENT_UNDO{jwt, file_id}` → `new_version`.
+* `UNDO <filename>` → Client→NS `OP_UNDO_TICKET`; Client→SS `OP_CLIENT_UNDO{ticket}` → `new_version`.
 
 ### 9.8 Access
 
@@ -517,7 +524,7 @@ Same as READ but opcode `OP_CLIENT_STREAM`; SS sends `ClientStreamWord` every **
 ### 9.9 Checkpoints
 
 * `CHECKPOINT <file> <tag>`
-  Client→NS `OP_CHECKPOINT_TICKET{filename, tag}` → Client→SS `OP_CLIENT_CHECKPOINT_CREATE{jwt, file_id, tag}`
+  Client→NS `OP_CHECKPOINT_TICKET{filename, tag}` → Client→SS `OP_CLIENT_CHECKPOINT_CREATE{ticket, tag}`
 * `VIEWCHECKPOINT <file> <tag>`
   Ticket then `OP_CLIENT_CHECKPOINT_VIEW` (stream chunks + done)
 * `REVERT <file> <tag>`
@@ -536,8 +543,9 @@ Same as READ but opcode `OP_CLIENT_STREAM`; SS sends `ClientStreamWord` every **
 1. **User registry**: unique usernames → `user_id`.
 2. **Login**: binds TCP connection to `user_id` for **≤ 30 min**.
 3. **Catalog & search**: enforce **unique filenames**, maintain filename index, support `VIEW` flags bitmask and `INFO`.
-4. **ACLs**: enforce for control ops; embed ACL hash (optional) & `uid` in JWT claims.
-5. **Tickets**: mint JWTs (`op`, `file_id`, `uid`, `aud`, `iat/exp`). Issue **UNDO** and **Checkpoint** tickets as separate opcodes.
+4. **ACLs**: enforce for control ops; reflect granted permissions by stamping `user_id`/`op` into tickets.
+5. **Tickets**: mint protobuf `Ticket` payloads (`server_addr`, `server_port`, `file_id`, `user_id`, `server_id`, `operation`,
+   `version`, `expires_unix`). Issue **UNDO** and **Checkpoint** tickets as separate opcodes.
 6. **Placement**: on `CREATE`, select a hosting SS; keep the mapping `file_id → server_id(s)`.
 7. **Proxy** to SS for control: `CREATE/DELETE/LIST/FETCH`.
 8. **Exec**: fetch file by `file_id` from SS; run sandboxed; stream back stdout/stderr.
@@ -564,15 +572,15 @@ Same as READ but opcode `OP_CLIENT_STREAM`; SS sends `ClientStreamWord` every **
 
    * **READ**: stream `ReadChunk*` then `ReadDone{version}`; close.
    * **STREAM**: send `ClientStreamWord` every **100 ms**; end with `ClientStreamDone`; close.
-   * **WRITE**: honor JWT, take sentence lock on `WRITE_BEGIN`; during Apply, mutate session buffer; on Commit, append to WAL, apply, bump `version`, **no reindex map**, release lock; close.
+  * **WRITE**: honor ticket (op=WRITE), take sentence lock on `WRITE_BEGIN`; during Apply, mutate session buffer; on Commit, append to WAL, apply, bump `version`, **no reindex map**, release lock; close.
    * **UNDO**: revert last committed change; bump `version`; close.
    * **Checkpoints**: create, view (stream), revert, list tags; close.
 5. **Post-change metadata**: immediately send `OP_SS_FILE_UPDATE_NOTIFY` with updated `FileSummary` after **every write/undo/change** (including checkpoint-revert).
 6. **Control from NS**: perform `CREATE/DELETE`, respond to `LIST_FILES`, fulfill `FETCH_FILE`, and serve `FILE_METADATA_REQUEST`.
 7. **Replication (as Replica SS)**:
 
-   * On `OP_SS_SYNC_REQUEST`: use `sync_ticket` to open **SS-Client→Primary** connection and send `OP_SS_SYNC_PULL{jwt, file_id}`.
-   * Read full content stream; **overwrite** local file entirely; update metadata/version; send `OP_SS_SYNC_RESULT` to NS (and optionally notify Primary).
+   * On `OP_SS_SYNC_REQUEST`: use `sync_ticket` to open **SS-Client→Primary** connection and send `OP_SS_SYNC_PULL{ticket}`.
+   * Read full content stream; **overwrite** local file entirely; update metadata/version; send `OP_SS_SYNC_RESULT` to NS (and notify the Primary if policy demands).
    * Close all sockets on completion.
 
 ---
@@ -590,12 +598,11 @@ Same as READ but opcode `OP_CLIENT_STREAM`; SS sends `ClientStreamWord` every **
 ---
 
 ## 13) Replication Workflow (normative)
-
 0. Precondition: Primary SS is healthy with a recent heartbeat (within configured tolerance). If not, NS defers issuing sync.
 1. **NS** decides to sync `file_id` from **Primary** to **Replica**.
 2. NS issues `SYNC` ticket (equivalent to READ ticket) with `aud=Primary SS`.
 3. NS sends `OP_SS_SYNC_REQUEST{file_id, primary_server_id, sync_ticket}` to **Replica SS**.
-4. Replica opens **new TCP** to **Primary SS-Client**, sends `OP_SS_SYNC_PULL{jwt, file_id}`.
+4. Replica opens **new TCP** to **Primary SS-Client**, sends `OP_SS_SYNC_PULL{ticket}`.
 5. Primary responds with one metadata frame `SsSyncPullMeta{summary}` (F_RESP|F_MORE), then zero or more `SsSyncPullChunk{data}` frames (F_RESP|F_MORE), then terminal `SsSyncPullDone{status, version}` (F_RESP).
 6. Replica writes a fresh `original.txt` from chunks, clears `append.txt`, rewrites `.idx`, resets `.journal`, and writes `.metadata` using `summary` fields (including `version`).
 7. Replica replies to NS with `OP_SS_SYNC_RESULT{success, new_version}`; NS updates placement state.
@@ -616,29 +623,29 @@ Same as READ but opcode `OP_CLIENT_STREAM`; SS sends `ClientStreamWord` every **
 ### 15.1 READ
 
 1. Client→NS: `OP_READ_TICKET{filename}`
-2. NS→Client: `Ticket{jwt, addr, port, file_id, version}`
-3. Client→SS: `OP_CLIENT_READ{jwt, file_id}` (new TCP)
+2. NS→Client: `Ticket{file_id, operation, server_addr, server_port, version}`
+3. Client→SS: `OP_CLIENT_READ{ticket}` (new TCP)
 4. SS→Client: `ReadChunk*` → `ReadDone` → close.
 
 ### 15.2 WRITE
 
 1. Client→NS: `OP_WRITE_TICKET{filename, sentence_number}`
-2. Client→SS: `OP_CLIENT_WRITE_BEGIN{jwt, file_id, sentence_number, expected_version}`
+2. Client→SS: `OP_CLIENT_WRITE_BEGIN{ticket, sentence_number, expected_version}`
 3. Client→SS: `OP_CLIENT_WRITE_APPLY{word_index, content}` repeated; **reuse same CorrId** as Begin.
 4. Client→SS: `OP_CLIENT_WRITE_COMMIT{}` (same CorrId) → `new_version`; SS closes.
 
 ### 15.3 STREAM
 
-* Ticket, then `OP_CLIENT_STREAM{jwt, file_id}`; words at **100 ms**; done; close.
+* Ticket, then `OP_CLIENT_STREAM{ticket}`; words at **100 ms**; done; close.
 
 ### 15.4 UNDO
 
 * Client→NS: `OP_UNDO_TICKET{filename}`
-* Client→SS: `OP_CLIENT_UNDO{jwt, file_id}` → `new_version`; close.
+* Client→SS: `OP_CLIENT_UNDO{ticket}` → `new_version`; close.
 
 ### 15.5 CHECKPOINTS
 
-* `CHECKPOINT` → ticket → `OP_CLIENT_CHECKPOINT_CREATE{jwt, file_id, tag}` → `version`
+* `CHECKPOINT` → ticket → `OP_CLIENT_CHECKPOINT_CREATE{ticket, tag}` → `version`
 * `VIEWCHECKPOINT` → ticket → `OP_CLIENT_CHECKPOINT_VIEW` (stream + done)
 * `REVERT` → ticket → `OP_CLIENT_CHECKPOINT_REVERT` → `new_version`
 * `LISTCHECKPOINTS` → ticket → `OP_CLIENT_CHECKPOINT_LIST` → `tags[]`
@@ -665,12 +672,11 @@ Same as READ but opcode `OP_CLIENT_STREAM`; SS sends `ClientStreamWord` every **
 ```
 Magic      : 4E 46 53 31        # 'NFS1'
 Version    : 01
-HeaderLen  : 22                 # decimal 34
+HeaderLen  : 1E                 # decimal 30
 Opcode     : 02 00              # OP_LOGIN
 Flags      : 01 00              # F_REQ
 CorrId     : <16 bytes UUID>
 PayloadLen : 18 00 00 00        # 24
-CRC32C     : xx xx xx xx
 ```
 
 Payload is protobuf‐encoded `LoginReq{ username: "alice" }`.
@@ -699,7 +705,7 @@ Payload is protobuf‐encoded `LoginReq{ username: "alice" }`.
 **Storage Server**
 
 * [ ] Register/heartbeat (`free_bytes`, `files`, `busy`).
-* [ ] Validate JWT; 1 op per TCP; close afterwards.
+* [ ] Validate ticket; 1 op per TCP; close afterwards.
 * [ ] Implement sentence tokenization, sentence lock, word-level updates with `.?!` splits.
 * [ ] WAL & version; `UNDO`; checkpoints (create/view/revert/list).
 * [ ] After every change, send `OP_SS_FILE_UPDATE_NOTIFY`.

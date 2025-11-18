@@ -1,0 +1,225 @@
+syntax = "proto3";
+package nfs;
+
+// Common -------------------------------------------------------------------
+message Empty {}
+
+message Status {
+  uint32 error_code = 1;   // 0 = OK
+  string error_message = 2;
+}
+
+message Ticket {
+  string server_addr = 1;   // always provided, even for replica tickets
+  uint32 server_port = 2;   // always provided
+  uint64 file_id = 3;
+  uint64 user_id = 4;
+  uint64 server_id = 5;
+  uint64 version = 6;       // use 0 if caller has no optimistic-lock hint
+  uint64 expires_unix = 7;  // unix seconds, <= 60s lifetime
+  string operation = 8;     // literal (READ/WRITE/...)
+}
+
+message FileSummary {
+  uint64 file_id = 1;
+  string filename = 2;          // globally unique name
+  string owner = 3;             // owner username
+  uint64 size_bytes = 4;
+  uint64 word_count = 5;
+  uint64 char_count = 6;
+  int64 created_unix = 7;
+  int64 updated_unix = 8;
+  int64 last_access_unix = 9;
+  repeated string placements = 10; // "ss:<server_id>"
+  uint64 version = 11;
+}
+
+// Client <-> NS -------------------------------------------------------------
+message RegisterReq { string username = 1; }
+message RegisterResp { Status status = 1; uint64 user_id = 2; }
+
+message LoginReq { string username = 1; }
+message LoginResp { Status status = 1; uint64 user_id = 2; int64 expires_unix = 3; }
+
+message ViewReq { uint32 view_flags = 1; }
+message ViewResp { Status status = 1; repeated FileSummary files = 2; }
+
+message InfoReq { string filename = 1; }
+message InfoResp {
+  Status status = 1;
+  FileSummary info = 2;
+  repeated string readers = 3;
+  repeated string writers = 4;
+}
+
+message ListUsersReq {}
+
+message UserSummary {
+  string username = 1;
+  uint64 user_id = 2;
+}
+
+message ListUsersResp { Status status = 1; repeated UserSummary users = 2; }
+
+enum AccessMode { READ = 0; WRITE = 1; }
+
+message AddAccessReq {
+  string filename = 1;
+  string target_user = 2;
+  AccessMode mode = 3;
+}
+
+message RemAccessReq {
+  string filename = 1;
+  string target_user = 2;
+}
+
+message MutateAccessResp { Status status = 1; }
+
+message CreateReq { string filename = 1; }
+message CreateResp { Status status = 1; uint64 file_id = 2; }
+
+message DeleteReq { string filename = 1; }
+message DeleteResp { Status status = 1; }
+
+message ReadTicketReq { string filename = 1; }
+message WriteTicketReq { string filename = 1; uint32 sentence_number = 2; }
+message StreamTicketReq { string filename = 1; }
+message UndoTicketReq { string filename = 1; }
+
+message TicketResp { Status status = 1; Ticket ticket = 2; }
+
+message ExecReq { string filename = 1; }
+message ExecResp {
+  Status status = 1;
+  bytes stdout = 2;
+  bytes stderr = 3;
+  sint32 exit_code = 4;
+}
+
+message CheckpointTicketReq { string filename = 1; string tag = 2; }
+message ListCheckpointsTicketReq { string filename = 1; }
+message CheckpointTicketResp { Status status = 1; Ticket ticket = 2; }
+
+// NS <-> SS -----------------------------------------------------------------
+message SsRegisterReq {
+  uint64 server_id = 1;
+  string ss_client_addr = 2;
+  uint32 ss_client_port = 3;
+  string ss_control_addr = 4;
+  uint32 ss_control_port = 5;
+  repeated FileSummary files = 6;
+}
+message SsRegisterResp { Status status = 1; uint64 assigned_server_id = 2; }
+
+message SsHeartbeat {
+  uint64 server_id = 1;
+  uint64 free_bytes = 2;
+  uint64 files = 3;
+  uint64 busy = 4;
+}
+message SsHeartbeatResp { Status status = 1; }
+
+message SsCreateReq {
+  uint64 server_id = 1;
+  uint64 file_id = 2;
+  string filename = 3;
+  string owner = 4;
+}
+message SsCreateResp { Status status = 1; }
+
+message SsDeleteReq {
+  uint64 server_id = 1;
+  uint64 file_id = 2;
+  string filename = 3;
+}
+message SsDeleteResp { Status status = 1; }
+
+message SsListFilesReq { uint64 server_id = 1; }
+message SsListFilesResp { Status status = 1; repeated FileSummary files = 2; }
+
+message SsFetchFileReq {
+  uint64 server_id = 1;
+  uint64 file_id = 2;
+}
+message SsFetchChunk { bytes data = 1; }
+message SsFetchDone { Status status = 1; uint64 version = 2; }
+
+message SsFileUpdateNotify {
+  uint64 server_id = 1;
+  uint64 file_id = 2;
+  FileSummary summary = 3;
+}
+message SsFileUpdateNotifyResp { Status status = 1; }
+
+message SsFileMetadataRequest {
+  uint64 server_id = 1;
+  uint64 file_id = 2;
+}
+message SsFileMetadataResp {
+  Status status = 1;
+  FileSummary summary = 2;
+}
+
+message SsSyncRequest {
+  uint64 file_id = 1;
+  uint64 primary_server_id = 2;
+  Ticket sync_ticket = 3;
+}
+message SsSyncResult {
+  uint64 file_id = 1;
+  bool success = 2;
+  string note = 3;
+  uint64 new_version = 4;
+  Status status = 5;
+}
+
+// Client <-> SS -------------------------------------------------------------
+message ClientReadReq { Ticket ticket = 1; }
+message ReadChunk { bytes data = 1; }
+message ReadDone { Status status = 1; uint64 version = 2; }
+
+message ClientWriteBeginReq {
+  Ticket ticket = 1;
+  uint32 sentence_number = 2;
+  uint64 expected_version = 3;
+}
+message ClientWriteBeginResp { Status status = 1; }
+
+message ClientWriteApplyReq {
+  uint32 word_index = 1;
+  string content = 2;
+}
+message ClientWriteApplyResp { Status status = 1; }
+
+message ClientWriteCommitReq {}
+message ClientWriteCommitResp { Status status = 1; uint64 new_version = 2; }
+
+message ClientStreamReq { Ticket ticket = 1; }
+message ClientStreamWord { string word = 1; }
+message ClientStreamDone { Status status = 1; uint64 version = 2; }
+
+message ClientUndoReq { Ticket ticket = 1; }
+message ClientUndoResp { Status status = 1; uint64 new_version = 2; }
+
+message ClientCheckpointCreateReq { Ticket ticket = 1; string tag = 2; }
+message ClientCheckpointCreateResp { Status status = 1; uint64 version = 2; }
+
+message ClientCheckpointViewReq { Ticket ticket = 1; string tag = 2; }
+message ClientCheckpointViewChunk { bytes data = 1; }
+message ClientCheckpointViewDone { Status status = 1; uint64 version = 2; }
+
+message ClientCheckpointRevertReq { Ticket ticket = 1; string tag = 2; }
+message ClientCheckpointRevertResp { Status status = 1; uint64 new_version = 2; }
+
+message ClientCheckpointListReq { Ticket ticket = 1; }
+message ClientCheckpointListResp {
+  Status status = 1;
+  repeated string tags = 2;
+}
+
+// SS <-> SS -----------------------------------------------------------------
+message SsSyncPullReq { Ticket ticket = 1; }
+message SsSyncPullMeta { FileSummary summary = 1; }
+message SsSyncPullChunk { bytes data = 1; }
+message SsSyncPullDone { Status status = 1; uint64 version = 2; }

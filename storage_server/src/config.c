@@ -1,88 +1,234 @@
-#include "ss/config.h"
+#include "ss_config.h"
 
+#include <errno.h>
 #include <getopt.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
-int ss_config_init(ss_config_t *cfg) {
-    if (!cfg) {
+#define DEFAULT_NS_HOST "127.0.0.1"
+#define DEFAULT_DATA_ROOT "/var/ss/data"
+
+enum {
+    OPT_NS_HOST = 1000,
+    OPT_NS_PORT,
+    OPT_CLIENT_ADDR,
+    OPT_CLIENT_PORT,
+    OPT_CONTROL_ADDR,
+    OPT_CONTROL_PORT,
+    OPT_DATA_ROOT,
+    OPT_LOG_DIR,
+    OPT_HELP
+};
+
+static void copy_into(char *dst, size_t dst_len, const char *value) {
+    if (!dst || !dst_len) {
+        return;
+    }
+    if (!value) {
+        dst[0] = '\0';
+        return;
+    }
+    snprintf(dst, dst_len, "%s", value);
+}
+
+static int join_path(char *dst, size_t dst_len, const char *prefix, const char *suffix) {
+    if (!dst || dst_len == 0 || !prefix || !suffix) {
+        errno = EINVAL;
         return -1;
     }
-    memset(cfg, 0, sizeof(*cfg));
-    snprintf(cfg->data_root, sizeof(cfg->data_root), "%s", SS_DEFAULT_DATA_ROOT);
-    snprintf(cfg->ns_addr, sizeof(cfg->ns_addr), "%s", SS_DEFAULT_NS_ADDR);
-    cfg->client_port = SS_DEFAULT_CLIENT_PORT;
-    cfg->control_port = SS_DEFAULT_CONTROL_PORT;
-    cfg->ns_port = SS_DEFAULT_NS_PORT;
-    cfg->configured_server_id = 0;
-    cfg->ns_public_key[0] = '\0';
+    size_t pre_len = strlen(prefix);
+    size_t suf_len = strlen(suffix);
+    size_t needed = pre_len + 1 + suf_len + 1;  // include '/' and NUL
+    if (needed > dst_len) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(dst, prefix, pre_len);
+    dst[pre_len] = '/';
+    memcpy(dst + pre_len + 1, suffix, suf_len);
+    dst[pre_len + 1 + suf_len] = '\0';
     return 0;
+}
+
+static int parse_port(const char *text, uint16_t *port_out) {
+    if (!text || !port_out) {
+        return -1;
+    }
+    char *end = NULL;
+    long port = strtol(text, &end, 10);
+    if (end == text || *end != '\0') {
+        return -1;
+    }
+    if (port <= 0 || port > 65535) {
+        return -1;
+    }
+    *port_out = (uint16_t)port;
+    return 0;
+}
+
+static void apply_env_overrides(SsConfig *cfg) {
+    const char *env;
+    if ((env = getenv("SS_NS_HOST")) != NULL) {
+        copy_into(cfg->ns_host, sizeof(cfg->ns_host), env);
+    }
+    if ((env = getenv("SS_NS_PORT")) != NULL) {
+        (void)parse_port(env, &cfg->ns_port);
+    }
+    if ((env = getenv("SS_CLIENT_ADDR")) != NULL) {
+        copy_into(cfg->client_bind_addr, sizeof(cfg->client_bind_addr), env);
+    }
+    if ((env = getenv("SS_CLIENT_PORT")) != NULL) {
+        (void)parse_port(env, &cfg->client_bind_port);
+    }
+    if ((env = getenv("SS_CONTROL_ADDR")) != NULL) {
+        copy_into(cfg->control_bind_addr, sizeof(cfg->control_bind_addr), env);
+    }
+    if ((env = getenv("SS_CONTROL_PORT")) != NULL) {
+        (void)parse_port(env, &cfg->control_bind_port);
+    }
+    if ((env = getenv("SS_DATA_ROOT")) != NULL) {
+        copy_into(cfg->data_root, sizeof(cfg->data_root), env);
+    }
+    if ((env = getenv("SS_LOG_DIR")) != NULL) {
+        copy_into(cfg->log_dir, sizeof(cfg->log_dir), env);
+    }
 }
 
 static void print_usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s [options]\n"
-            "  --data-root=<path>\n"
-            "  --client-port=<port>\n"
-            "  --control-port=<port>\n"
-            "  --ns-addr=<addr>\n"
-            "  --ns-port=<port>\n"
-            "  --ns-key=<path to NS RSA public key>\n"
-            "  --server-id=<id>\n",
-            prog);
+            "Options:\n"
+            "  --ns-host <host>         NS control host (default %s)\n"
+            "  --ns-port <port>         NS control port (default 7001)\n"
+            "  --client-addr <addr>     SS-Client bind address (default 0.0.0.0)\n"
+            "  --client-port <port>     SS-Client bind port (default 7200)\n"
+            "  --control-addr <addr>    SS-Control bind address (default 0.0.0.0)\n"
+            "  --control-port <port>    SS-Control bind port (default 7201)\n"
+            "  --data-root <path>       Data root (default %s)\n"
+            "  --log-dir <path>         Logs directory (default <data-root>/logs)\n"
+            "  --help                   Show this message\n",
+            prog ? prog : "ss_main", DEFAULT_NS_HOST, DEFAULT_DATA_ROOT);
 }
 
-int ss_config_parse(ss_config_t *cfg, int argc, char **argv) {
+int ss_config_init(SsConfig *cfg) {
+    if (!cfg) {
+        return -1;
+    }
+    memset(cfg, 0, sizeof(*cfg));
+    copy_into(cfg->ns_host, sizeof(cfg->ns_host), DEFAULT_NS_HOST);
+    cfg->ns_port = 7001;
+    copy_into(cfg->client_bind_addr, sizeof(cfg->client_bind_addr), "0.0.0.0");
+    cfg->client_bind_port = 7200;
+    copy_into(cfg->control_bind_addr, sizeof(cfg->control_bind_addr), "0.0.0.0");
+    cfg->control_bind_port = 7201;
+    copy_into(cfg->data_root, sizeof(cfg->data_root), DEFAULT_DATA_ROOT);
+    cfg->log_dir[0] = '\0';
+    cfg->files_json_path[0] = '\0';
+    cfg->server_meta_path[0] = '\0';
+    apply_env_overrides(cfg);
+    return ss_config_prepare_paths(cfg);
+}
+
+int ss_config_parse_args(SsConfig *cfg, int argc, char **argv) {
     if (!cfg) {
         return -1;
     }
 
-    static struct option long_opts[] = {
-        {"data-root", required_argument, NULL, 1},
-        {"client-port", required_argument, NULL, 2},
-        {"control-port", required_argument, NULL, 3},
-        {"ns-addr", required_argument, NULL, 4},
-        {"ns-port", required_argument, NULL, 5},
-        {"ns-key", required_argument, NULL, 6},
-        {"server-id", required_argument, NULL, 7},
-        {"help", no_argument, NULL, 'h'},
-        {0, 0, 0, 0},
-    };
+    static const struct option long_opts[] = {
+        {"ns-host", required_argument, NULL, OPT_NS_HOST},
+        {"ns-port", required_argument, NULL, OPT_NS_PORT},
+        {"client-addr", required_argument, NULL, OPT_CLIENT_ADDR},
+        {"client-port", required_argument, NULL, OPT_CLIENT_PORT},
+        {"control-addr", required_argument, NULL, OPT_CONTROL_ADDR},
+        {"control-port", required_argument, NULL, OPT_CONTROL_PORT},
+        {"data-root", required_argument, NULL, OPT_DATA_ROOT},
+        {"log-dir", required_argument, NULL, OPT_LOG_DIR},
+        {"help", no_argument, NULL, OPT_HELP},
+        {0, 0, 0, 0}};
 
     int opt;
-    int idx = 0;
-    while ((opt = getopt_long(argc, argv, "h", long_opts, &idx)) != -1) {
+    int opt_index = 0;
+    opterr = 0;
+
+    while ((opt = getopt_long(argc, argv, "", long_opts, &opt_index)) != -1) {
         switch (opt) {
-            case 1:
-                snprintf(cfg->data_root, sizeof(cfg->data_root), "%s", optarg);
+            case OPT_NS_HOST:
+                copy_into(cfg->ns_host, sizeof(cfg->ns_host), optarg);
                 break;
-            case 2:
-                cfg->client_port = (uint16_t)strtoul(optarg, NULL, 10);
+            case OPT_NS_PORT:
+                if (parse_port(optarg, &cfg->ns_port) != 0) {
+                    fprintf(stderr, "Invalid NS port: %s\n", optarg);
+                    return -1;
+                }
                 break;
-            case 3:
-                cfg->control_port = (uint16_t)strtoul(optarg, NULL, 10);
+            case OPT_CLIENT_ADDR:
+                copy_into(cfg->client_bind_addr, sizeof(cfg->client_bind_addr), optarg);
                 break;
-            case 4:
-                snprintf(cfg->ns_addr, sizeof(cfg->ns_addr), "%s", optarg);
+            case OPT_CLIENT_PORT:
+                if (parse_port(optarg, &cfg->client_bind_port) != 0) {
+                    fprintf(stderr, "Invalid client port: %s\n", optarg);
+                    return -1;
+                }
                 break;
-            case 5:
-                cfg->ns_port = (uint16_t)strtoul(optarg, NULL, 10);
+            case OPT_CONTROL_ADDR:
+                copy_into(cfg->control_bind_addr, sizeof(cfg->control_bind_addr), optarg);
                 break;
-            case 6:
-                snprintf(cfg->ns_public_key, sizeof(cfg->ns_public_key), "%s", optarg);
+            case OPT_CONTROL_PORT:
+                if (parse_port(optarg, &cfg->control_bind_port) != 0) {
+                    fprintf(stderr, "Invalid control port: %s\n", optarg);
+                    return -1;
+                }
                 break;
-            case 7:
-                cfg->configured_server_id = strtoull(optarg, NULL, 10);
+            case OPT_DATA_ROOT:
+                copy_into(cfg->data_root, sizeof(cfg->data_root), optarg);
                 break;
-            case 'h':
+            case OPT_LOG_DIR:
+                copy_into(cfg->log_dir, sizeof(cfg->log_dir), optarg);
+                break;
+            case OPT_HELP:
+                print_usage(argv[0]);
+                return 1;
             default:
                 print_usage(argv[0]);
                 return -1;
         }
     }
 
-    if (cfg->ns_public_key[0] == '\0') {
-        fprintf(stderr, "NS public key path is required (--ns-key)\n");
+    return ss_config_prepare_paths(cfg);
+}
+
+int ss_config_prepare_paths(SsConfig *cfg) {
+    if (!cfg) {
         return -1;
     }
-
+    if (cfg->data_root[0] == '\0') {
+        copy_into(cfg->data_root, sizeof(cfg->data_root), DEFAULT_DATA_ROOT);
+    }
+    if (cfg->log_dir[0] == '\0') {
+        if (join_path(cfg->log_dir, sizeof(cfg->log_dir), cfg->data_root, "logs") != 0) {
+            return -1;
+        }
+    }
+    if (join_path(cfg->files_json_path, sizeof(cfg->files_json_path), cfg->data_root, "files.json") != 0) {
+        return -1;
+    }
+    if (join_path(cfg->server_meta_path, sizeof(cfg->server_meta_path), cfg->data_root, "server.meta") != 0) {
+        return -1;
+    }
     return 0;
+}
+
+void ss_config_dump(const SsConfig *cfg) {
+    if (!cfg) {
+        return;
+    }
+    printf("Storage Server configuration:\n");
+    printf("  NS control: %s:%u\n", cfg->ns_host, cfg->ns_port);
+    printf("  SS-Client bind: %s:%u\n", cfg->client_bind_addr, cfg->client_bind_port);
+    printf("  SS-Control bind: %s:%u\n", cfg->control_bind_addr, cfg->control_bind_port);
+    printf("  Data root: %s\n", cfg->data_root);
+    printf("  Logs dir: %s\n", cfg->log_dir);
+    printf("  files.json: %s\n", cfg->files_json_path);
+    printf("  server.meta: %s\n", cfg->server_meta_path);
 }
