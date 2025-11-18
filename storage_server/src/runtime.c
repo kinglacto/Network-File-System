@@ -500,8 +500,13 @@ static int handle_ss_fetch_file(SsRuntime *rt, int fd, const SsFrameHeader *hdr,
     }
     char *data = NULL;
     size_t len = 0;
-    if (code == SS_ERR_OK && ss_file_materialize(state, &data, &len) != 0) {
-        code = SS_ERR_INTERNAL;
+    int guard_locked = 0;
+    if (code == SS_ERR_OK) {
+        pthread_rwlock_rdlock(&state->guard);
+        guard_locked = 1;
+        if (ss_file_materialize(state, &data, &len) != 0) {
+            code = SS_ERR_INTERNAL;
+        }
     }
     if (code == SS_ERR_OK) {
         size_t offset = 0;
@@ -519,6 +524,9 @@ static int handle_ss_fetch_file(SsRuntime *rt, int fd, const SsFrameHeader *hdr,
             }
             offset += chunk;
         }
+    }
+    if (state && guard_locked) {
+        pthread_rwlock_unlock(&state->guard);
     }
     Nfs__SsFetchDone done = NFS__SS_FETCH_DONE__INIT;
     Nfs__Status status = NFS__STATUS__INIT;

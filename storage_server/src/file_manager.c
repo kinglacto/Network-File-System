@@ -673,8 +673,9 @@ uint64_t ss_count_words(const char *text, size_t len) {
     bool in_word = false;
     for (size_t i = 0; i < len; ++i) {
         char c = text[i];
-        bool is_space = (c == ' ' || c == '\n' || c == '\r' || c == '\t');
-        if (is_space) {
+        bool is_boundary = (c == ' ' || c == '\n' || c == '\r' || c == '\t' ||
+                            c == '.' || c == '!' || c == '?');
+        if (is_boundary) {
             in_word = false;
         } else if (!in_word) {
             words++;

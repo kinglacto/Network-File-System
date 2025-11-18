@@ -155,6 +155,9 @@ static int handle_client_read(SsContext *ctx, SsClientConn *conn, const SsFrameH
     pthread_rwlock_rdlock(&state->guard);
     if (ss_file_state_ensure_loaded(state) != 0) {
         pthread_rwlock_unlock(&state->guard);
+        pthread_mutex_lock(&state->state_lock);
+        if (state->active_readers > 0) state->active_readers--;
+        pthread_mutex_unlock(&state->state_lock);
         nfs__client_read_req__free_unpacked(req, NULL);
         log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_INTERNAL, "READ_FAIL");
         return send_read_done(conn->fd, hdr->corr_id, SS_ERR_INTERNAL, "Failed to load file", 0);
@@ -220,6 +223,9 @@ static int handle_client_stream(SsContext *ctx, SsClientConn *conn, const SsFram
     pthread_rwlock_rdlock(&state->guard);
     if (ss_file_state_ensure_loaded(state) != 0) {
         pthread_rwlock_unlock(&state->guard);
+        pthread_mutex_lock(&state->state_lock);
+        if (state->active_readers > 0) state->active_readers--;
+        pthread_mutex_unlock(&state->state_lock);
         nfs__client_stream_req__free_unpacked(req, NULL);
         log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_INTERNAL, "STREAM_FAIL");
         return send_stream_done(conn->fd, hdr->corr_id, SS_ERR_INTERNAL, "Failed to load file", 0);
