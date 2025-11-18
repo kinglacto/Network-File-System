@@ -1,5 +1,7 @@
 {
   "files": {
-    "1": "file.txt"
+    "1": "file.txt",
+    "3": "test1.txt",
+    "6": "a.txt"
   }
 }

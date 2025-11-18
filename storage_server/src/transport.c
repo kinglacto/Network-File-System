@@ -47,7 +47,12 @@ static int write_full(int fd, const void *buf, size_t len) {
     const uint8_t *ptr = buf;
     size_t total = 0;
     while (total < len) {
-        ssize_t wrote = write(fd, ptr + total, len - total);
+        ssize_t wrote;
+#ifdef MSG_NOSIGNAL
+        wrote = send(fd, ptr + total, len - total, MSG_NOSIGNAL);
+#else
+        wrote = write(fd, ptr + total, len - total);
+#endif
         if (wrote < 0) {
             if (errno == EINTR) {
                 continue;

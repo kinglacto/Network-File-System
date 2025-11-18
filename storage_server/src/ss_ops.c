@@ -26,6 +26,22 @@
 #define MAX_FRAME_CHUNK 65536
 #define STREAM_DELAY_USEC 100000
 
+static int is_sentence_delim(char c) {
+    return c == '.' || c == '!' || c == '?';
+}
+
+static char *ss_strndup(const char *src, size_t len) {
+    char *out = malloc(len + 1);
+    if (!out) {
+        return NULL;
+    }
+    if (len > 0 && src) {
+        memcpy(out, src, len);
+    }
+    out[len] = '\0';
+    return out;
+}
+
 typedef struct {
     uint64_t file_id;
     FileState *state;
@@ -37,6 +53,7 @@ typedef struct {
     char **words;
     size_t word_count;
     size_t word_cap;
+    char *trailing_delim;
 } WriteSession;
 
 static int handle_client_read(SsContext *ctx, SsClientConn *conn, const SsFrameHeader *hdr, uint8_t *payload);
@@ -329,7 +346,12 @@ static int handle_client_write(SsContext *ctx, SsClientConn *conn, const SsFrame
             nfs__client_write_begin_req__free_unpacked(req, NULL);
             return send_status_only(conn->fd, OP_CLIENT_WRITE_BEGIN, hdr->corr_id, SS_ERR_INTERNAL, "Read sentence failed");
         }
-        write_session_set_words_from_text(&session, text, len);
+        if (write_session_set_words_from_text(&session, text, len) != 0) {
+            ss_sentence_lock_release(ctx, req->ticket->file_id, lock_target, hdr->corr_id, conn->fd);
+            write_session_reset(&session);
+            nfs__client_write_begin_req__free_unpacked(req, NULL);
+            return send_status_only(conn->fd, OP_CLIENT_WRITE_BEGIN, hdr->corr_id, SS_ERR_INTERNAL, "Parse sentence failed");
+        }
         free(text);
     }
     int resp = send_status_only(conn->fd, OP_CLIENT_WRITE_BEGIN, hdr->corr_id, SS_ERR_OK, "OK");
@@ -739,6 +761,7 @@ static int write_session_init(WriteSession *session) {
     session->words = NULL;
     session->word_count = 0;
     session->word_cap = 0;
+    session->trailing_delim = NULL;
     return 0;
 }
 
@@ -747,9 +770,11 @@ static void write_session_reset(WriteSession *session) {
         free(session->words[i]);
     }
     free(session->words);
+    free(session->trailing_delim);
     session->words = NULL;
     session->word_count = 0;
     session->word_cap = 0;
+    session->trailing_delim = NULL;
 }
 
 static int write_session_reserve(WriteSession *session, size_t needed) {
@@ -776,18 +801,44 @@ static int write_session_set_anchor(WriteSession *session, uint64_t file_id, Fil
 
 static int write_session_set_words_from_text(WriteSession *session, const char *text, size_t len) {
     write_session_reserve(session, 0);
-    size_t count = 0;
-    size_t i = 0;
-    while (i < len) {
-        while (i < len && text[i] == ' ') i++;
-        if (i >= len) break;
-        size_t start = i;
-        while (i < len && text[i] != ' ') i++;
-        size_t word_len = i - start;
-        if (write_session_reserve(session, count + 1) != 0) {
+    session->word_count = 0;
+    size_t trimmed_len = len;
+    while (trimmed_len > 0 && text[trimmed_len - 1] == ' ') {
+        trimmed_len--;
+    }
+    size_t delim_start = trimmed_len;
+    while (delim_start > 0 && is_sentence_delim(text[delim_start - 1])) {
+        delim_start--;
+    }
+    free(session->trailing_delim);
+    session->trailing_delim = NULL;
+    size_t delim_len = trimmed_len - delim_start;
+    if (delim_len > 0) {
+        session->trailing_delim = ss_strndup(text + delim_start, delim_len);
+        if (!session->trailing_delim) {
             return -1;
         }
-        session->words[count++] = strndup(text + start, word_len);
+    }
+    size_t payload_len = delim_start;
+    size_t count = 0;
+    size_t i = 0;
+    while (i < payload_len) {
+        while (i < payload_len && text[i] == ' ') i++;
+        if (i >= payload_len) break;
+        size_t start = i;
+        while (i < payload_len && text[i] != ' ') i++;
+        size_t word_len = i - start;
+        if (write_session_reserve(session, count + 1) != 0) {
+            session->word_count = count;
+            return -1;
+        }
+        char *word = ss_strndup(text + start, word_len);
+        if (!word) {
+            session->word_count = count;
+            return -1;
+        }
+        session->words[count++] = word;
+        session->word_count = count;
     }
     session->word_count = count;
     return 0;
@@ -823,10 +874,6 @@ static int write_session_insert_tokens(WriteSession *session, uint32_t word_inde
 static int perform_write_commit(SsContext *ctx, SsClientConn *conn, WriteSession *session, const uint8_t corr_id[16], uint64_t expected_version, const Nfs__Ticket *ticket) {
     FileState *state = session->state;
     pthread_rwlock_wrlock(&state->guard);
-    if (expected_version != 0 && state->metadata.version != expected_version) {
-        pthread_rwlock_unlock(&state->guard);
-        return send_status_only(conn->fd, OP_CLIENT_WRITE_COMMIT, corr_id, SS_ERR_CONFLICT, "Version mismatch");
-    }
     char *before_bytes = NULL;
     size_t before_len = 0;
     if (ss_file_materialize(state, &before_bytes, &before_len) != 0) {
@@ -850,6 +897,34 @@ static int perform_write_commit(SsContext *ctx, SsClientConn *conn, WriteSession
     }
     size_t sentence_len = 0;
     char *sentence_text = join_words(session, &sentence_len);
+    if (!sentence_text) {
+        pthread_rwlock_unlock(&state->guard);
+        ss_file_free_journal_record(&journal);
+        return send_status_only(conn->fd, OP_CLIENT_WRITE_COMMIT, corr_id, SS_ERR_INTERNAL, "Join failed");
+    }
+    const char *suffix = (session->trailing_delim && session->trailing_delim[0]) ? session->trailing_delim : "";
+    if (suffix[0]) {
+        int append_suffix = 1;
+        if (sentence_len > 0 && is_sentence_delim(sentence_text[sentence_len - 1])) {
+            append_suffix = 0;
+        }
+        if (append_suffix) {
+            size_t suffix_len = strlen(suffix);
+            char *extended = malloc(sentence_len + suffix_len + 1);
+            if (!extended) {
+                free(sentence_text);
+                pthread_rwlock_unlock(&state->guard);
+                ss_file_free_journal_record(&journal);
+                return send_status_only(conn->fd, OP_CLIENT_WRITE_COMMIT, corr_id, SS_ERR_INTERNAL, "Alloc failed");
+            }
+            memcpy(extended, sentence_text, sentence_len);
+            memcpy(extended + sentence_len, suffix, suffix_len);
+            extended[sentence_len + suffix_len] = '\0';
+            free(sentence_text);
+            sentence_text = extended;
+            sentence_len += suffix_len;
+        }
+    }
     char **sentences = NULL;
     size_t sentence_count = 0;
     tokenize_sentences(sentence_text ? sentence_text : "", sentence_len, &sentences, &sentence_count);

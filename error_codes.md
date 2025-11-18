@@ -7,6 +7,7 @@ Keep updating:
 | 1002 | VERSION_UNSUPPORTED |
 | 1101 | UNAUTHORIZED        |
 | 1103 | FORBIDDEN           |
+| 1104 | ALREADY_LOGGED_IN   |
 | 1204 | NOT_FOUND           |
 | 1205 | NAME_EXISTS         |
 | 1210 | FILE_LOCKED         |

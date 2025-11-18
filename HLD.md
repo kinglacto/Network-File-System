@@ -3,14 +3,15 @@
 ## 0) Boot & Deployment Assumptions
 
 * **Single NS** is authoritative for users, file catalog, ACLs, and placements.
-* **Many SS**. Each SS exposes 2 listeners: **SS-Client** (for client data operations) and **SS-Control** (for NS commands).
+* **Many SS**. Each SS exposes **one inbound SS-Client listener** (for client data operations) and maintains a persistent
+  **outbound** TCP connection to the NS’s SS-Control endpoint for register/heartbeat/control ops. There is no inbound
+  SS-Control listener on the SS.
 * **Many Clients**.
 * **Default ports** (may be overridden via CLI/env):
 
   * NS for Clients: `0.0.0.0:7000`
-  * NS for SS (control): `0.0.0.0:7001`
+  * NS for SS (control, dialed by SS): `0.0.0.0:7001`
   * SS-Client: `0.0.0.0:7200`
-  * SS-Control: `0.0.0.0:7201`
 * **Security model**: Identities are “basic id” (username/user_id for Clients; server_id for SS) plus short-lived **tickets**
   issued by the NS for Client→SS and SS→SS data operations. Tickets embed the destination server, operation, file_id,
   user_id and expiry; they are opaque to Clients but validated by SS.
@@ -332,7 +333,7 @@ message CheckpointTicketResp { Status status = 1; Ticket ticket = 2; }
 
 ```protobuf
 message SsRegisterReq {
-  uint64 server_id = 1;               // set to 0 if requesting a new assignment
+  uint64 server_id = 1;               // SS always sends 0 on boot to request a fresh assignment (IDs not persisted)
   string ss_client_addr = 2;          // host/IP for clients or replicas
   uint32 ss_client_port = 3;
   string ss_control_addr = 4;         // host/IP for NS control
@@ -514,8 +515,12 @@ Same as READ but opcode `OP_CLIENT_STREAM`; SS sends `ClientStreamWord` every **
    * Serve `OP_SS_FILE_METADATA_REQUEST` to refresh info on demand.
 ## 11) SS Functional Contract
 
-1. **Persistent store** per `file_id`: UTF-8 text, metadata, and WAL enabling crash recovery & `UNDO`.
-2. **Registration**: on boot, connect to NS control; send `OP_SS_REGISTER` incl. SS-Client and SS-Control addresses/ports, and initial catalog.
+1. **Persistent store** per `file_id`: UTF-8 text, metadata, and WAL enabling crash recovery & `UNDO`. On very rare cases
+   where the `.idx` snapshot goes missing or corrupt, the SS rebuilds the sentence list from `original.txt` only, truncates
+   `append.txt`, and continues serving the last compacted contents (recent edits that had not yet been compacted are lost).
+2. **Registration**: on boot, connect to NS control; send `OP_SS_REGISTER` incl. SS-Client address/port and initial
+   catalog. **Server IDs are never persisted**—each process start sets `server_id = 0` in the register request and accepts
+   whatever `assigned_server_id` the NS returns for that run.
 3. **Heartbeat**: periodically send `OP_SS_HEARTBEAT{free_bytes, files, busy}`.
 4. **Data ops (Client/Replica as “client”)**:
 

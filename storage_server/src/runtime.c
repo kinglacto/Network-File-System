@@ -78,6 +78,13 @@ int ss_runtime_run(const SsConfig *cfg, SsServerMeta *meta) {
     SsRuntime rt;
     memset(&rt, 0, sizeof(rt));
     rt.worker_pool = NULL;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    if (sigaction(SIGPIPE, &sa, NULL) != 0) {
+        ss_log_msg("ERROR", "Failed to ignore SIGPIPE: %s", strerror(errno));
+        return -1;
+    }
     if (ss_context_init(&rt.ctx, cfg, meta) != 0) {
         ss_log_msg("ERROR", "Failed to initialize context");
         return -1;

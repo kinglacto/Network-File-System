@@ -1308,6 +1308,9 @@ int ss_file_compact(struct SsContext *ctx, FileManager *mgr, uint64_t file_id) {
     if (!state) {
         return -1;
     }
+    if (ss_file_state_ensure_loaded(state) != 0) {
+        return -1;
+    }
     pthread_rwlock_wrlock(&state->guard);
     if (state->append_size == 0) {
         pthread_rwlock_unlock(&state->guard);

@@ -79,6 +79,7 @@
 #define NS_ERR_UNAUTHORIZED 1101
 #define NS_ERR_SESSION_EXPIRED 1102
 #define NS_ERR_FORBIDDEN 1103
+#define NS_ERR_ALREADY_LOGGED_IN 1104
 #define NS_ERR_NOT_FOUND 1204
 #define NS_ERR_NAME_EXISTS 1205
 #define NS_ERR_FILE_LOCKED 1210
@@ -198,6 +199,11 @@ typedef struct NsFileLocation {
     uint64_t server_id;
 } NsFileLocation;
 
+typedef struct NsActiveUser {
+    uint64_t user_id;
+    NsConn *conn;
+} NsActiveUser;
+
 typedef struct NsRpcResult {
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -261,6 +267,7 @@ static void ns_runtime_clear_file_location(NsRuntime *runtime, uint64_t file_id)
 static void ns_runtime_clear_server_locations_locked(NsRuntime *runtime, uint64_t server_id);
 static void ns_runtime_destroy_tables(NsRuntime *runtime);
 static void ns_runtime_free_struct(NsRuntime *runtime);
+static void ns_runtime_clear_active_user(NsRuntime *runtime, uint64_t user_id, NsConn *conn);
 
 struct NsRuntime {
     NsConfig *config;
@@ -282,6 +289,8 @@ struct NsRuntime {
     NsServerConnInfo *servers;
     NsHashTable server_index;
     NsHashTable file_locations;
+    NsHashTable active_users;
+    pthread_mutex_t active_users_mu;
     uint64_t next_server_id;
     pthread_mutex_t pending_mu;
     NsPendingRequest *pending_head;
@@ -322,6 +331,10 @@ static uint32_t ns_client_check_session(NsConn *conn, char *msg, size_t msg_len)
     uint64_t now = ns_now_seconds();
     if (conn->u.client.login_expires && now > conn->u.client.login_expires) {
         conn->u.client.logged_in = false;
+        NsRuntime *rt = conn->worker ? conn->worker->runtime : NULL;
+        if (rt) {
+            ns_runtime_clear_active_user(rt, conn->u.client.user_id, conn);
+        }
         if (msg && msg_len) {
             snprintf(msg, msg_len, "Session expired");
         }
@@ -1446,6 +1459,16 @@ static void ns_runtime_destroy_tables(NsRuntime *runtime) {
     }
     ns_ht_destroy(&runtime->file_locations);
     ns_ht_destroy(&runtime->server_index);
+    if (runtime->active_users.entries) {
+        for (size_t i = 0; i < runtime->active_users.capacity; ++i) {
+            NsHashEntry *entry = &runtime->active_users.entries[i];
+            if (entry->in_use && entry->value) {
+                free(entry->value);
+                entry->value = NULL;
+            }
+        }
+    }
+    ns_ht_destroy(&runtime->active_users);
 }
 
 static void ns_runtime_free_struct(NsRuntime *runtime) {
@@ -1492,6 +1515,19 @@ static bool ns_addr_is_wildcard(const char *addr) {
         return true;
     }
     return false;
+}
+
+static void ns_runtime_clear_active_user(NsRuntime *runtime, uint64_t user_id, NsConn *conn) {
+    if (!runtime || user_id == 0) {
+        return;
+    }
+    pthread_mutex_lock(&runtime->active_users_mu);
+    NsActiveUser *entry = ns_ht_get_u64(&runtime->active_users, user_id);
+    if (entry && (!conn || entry->conn == conn)) {
+        ns_ht_remove_u64(&runtime->active_users, user_id);
+        free(entry);
+    }
+    pthread_mutex_unlock(&runtime->active_users_mu);
 }
 
 static bool ns_runtime_get_file_server_id(NsRuntime *runtime, uint64_t file_id, uint64_t *server_id_out) {
@@ -1943,6 +1979,7 @@ static void ns_worker_detach_conn(NsWorker *worker, NsConn *conn, const char *re
         if (conn->type == NS_CONN_SS) {
             ns_runtime_remove_server_conn(conn->worker->runtime, conn->u.ss.server_id, conn);
         } else if (conn->type == NS_CONN_CLIENT) {
+            ns_runtime_clear_active_user(conn->worker->runtime, conn->u.client.user_id, conn);
             ns_exec_cancel_for_conn(conn->worker->runtime, conn);
         }
         if (conn->type == NS_CONN_CLIENT || conn->type == NS_CONN_SS) {
@@ -2321,6 +2358,49 @@ static void ns_handle_login(NsConn *conn, const NsFrameHeader *hdr, const uint8_
     pthread_rwlock_unlock(&runtime->state_lock);
     if (!user) {
         ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_NOT_FOUND, "Unknown user");
+        ns_send_client_response(conn, hdr, NS_OPCODE_LOGIN, (ProtobufCMessage *)&resp, &status);
+        nfs__login_req__free_unpacked(req, NULL);
+        return;
+    }
+    bool conflict = false;
+    bool slot_error = false;
+    char conflict_addr[INET_ADDRSTRLEN];
+    uint16_t conflict_port = 0;
+    pthread_mutex_lock(&runtime->active_users_mu);
+    NsActiveUser *slot = ns_ht_get_u64(&runtime->active_users, user->user_id);
+    if (slot && slot->conn && slot->conn != conn) {
+        conflict = true;
+        snprintf(conflict_addr, sizeof(conflict_addr), "%s",
+                 slot->conn->peer_addr[0] ? slot->conn->peer_addr : "unknown");
+        conflict_port = slot->conn->peer_port;
+    } else {
+        if (!slot) {
+            slot = calloc(1, sizeof(*slot));
+            if (!slot) {
+                slot_error = true;
+            } else {
+                slot->user_id = user->user_id;
+                if (!ns_ht_put_u64(&runtime->active_users, slot->user_id, slot)) {
+                    free(slot);
+                    slot = NULL;
+                    slot_error = true;
+                }
+            }
+        }
+        if (!slot_error && slot) {
+            slot->conn = conn;
+        }
+    }
+    pthread_mutex_unlock(&runtime->active_users_mu);
+    if (conflict) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_ALREADY_LOGGED_IN,
+                      "User already logged in from %s:%u", conflict_addr, conflict_port);
+        ns_send_client_response(conn, hdr, NS_OPCODE_LOGIN, (ProtobufCMessage *)&resp, &status);
+        nfs__login_req__free_unpacked(req, NULL);
+        return;
+    }
+    if (slot_error) {
+        ns_status_set(&status, status_msg, sizeof(status_msg), NS_ERR_INTERNAL, "Unable to register session");
         ns_send_client_response(conn, hdr, NS_OPCODE_LOGIN, (ProtobufCMessage *)&resp, &status);
         nfs__login_req__free_unpacked(req, NULL);
         return;
@@ -3503,9 +3583,18 @@ int ns_runtime_start(NsRuntime **runtime_out, NsConfig *cfg, NsLogger *logger,
         ns_runtime_free_struct(runtime);
         return -1;
     }
+    if (pthread_mutex_init(&runtime->active_users_mu, NULL) != 0) {
+        pthread_mutex_destroy(&runtime->exec_mu);
+        pthread_mutex_destroy(&runtime->pending_mu);
+        pthread_mutex_destroy(&runtime->servers_mu);
+        pthread_rwlock_destroy(&runtime->state_lock);
+        ns_runtime_free_struct(runtime);
+        return -1;
+    }
     runtime->servers = NULL;
     ns_ht_init(&runtime->server_index, NS_HASH_KEY_U64);
     ns_ht_init(&runtime->file_locations, NS_HASH_KEY_U64);
+    ns_ht_init(&runtime->active_users, NS_HASH_KEY_U64);
     runtime->next_server_id = 1;
     runtime->verbose_debug = NS_VERBOSE_DEBUG_DEFAULT ? true : false;
     runtime->pending_head = NULL;
@@ -3541,6 +3630,7 @@ int ns_runtime_start(NsRuntime **runtime_out, NsConfig *cfg, NsLogger *logger,
     runtime->client_listen_fd = ns_create_listener(cfg->client_port);
     if (runtime->client_listen_fd < 0) {
         NS_LOG_ERROR(logger, "Failed to bind client listener on port %u", cfg->client_port);
+        pthread_mutex_destroy(&runtime->active_users_mu);
         pthread_mutex_destroy(&runtime->exec_mu);
         pthread_mutex_destroy(&runtime->pending_mu);
         pthread_mutex_destroy(&runtime->servers_mu);
@@ -3552,6 +3642,7 @@ int ns_runtime_start(NsRuntime **runtime_out, NsConfig *cfg, NsLogger *logger,
     if (runtime->ss_listen_fd < 0) {
         NS_LOG_ERROR(logger, "Failed to bind SS listener on port %u", cfg->ss_port);
         close(runtime->client_listen_fd);
+        pthread_mutex_destroy(&runtime->active_users_mu);
         pthread_mutex_destroy(&runtime->exec_mu);
         pthread_mutex_destroy(&runtime->pending_mu);
         pthread_mutex_destroy(&runtime->servers_mu);
@@ -3563,6 +3654,7 @@ int ns_runtime_start(NsRuntime **runtime_out, NsConfig *cfg, NsLogger *logger,
         NS_LOG_ERROR(logger, "Failed to start client worker pool");
         close(runtime->client_listen_fd);
         close(runtime->ss_listen_fd);
+        pthread_mutex_destroy(&runtime->active_users_mu);
         pthread_mutex_destroy(&runtime->exec_mu);
         pthread_mutex_destroy(&runtime->pending_mu);
         pthread_mutex_destroy(&runtime->servers_mu);
@@ -3575,6 +3667,7 @@ int ns_runtime_start(NsRuntime **runtime_out, NsConfig *cfg, NsLogger *logger,
         ns_worker_pool_shutdown(&runtime->client_pool);
         close(runtime->client_listen_fd);
         close(runtime->ss_listen_fd);
+        pthread_mutex_destroy(&runtime->active_users_mu);
         pthread_mutex_destroy(&runtime->exec_mu);
         pthread_mutex_destroy(&runtime->pending_mu);
         pthread_mutex_destroy(&runtime->servers_mu);
@@ -3589,6 +3682,7 @@ int ns_runtime_start(NsRuntime **runtime_out, NsConfig *cfg, NsLogger *logger,
         ns_worker_pool_shutdown(&runtime->client_pool);
         close(runtime->client_listen_fd);
         close(runtime->ss_listen_fd);
+        pthread_mutex_destroy(&runtime->active_users_mu);
         pthread_mutex_destroy(&runtime->exec_mu);
         pthread_mutex_destroy(&runtime->pending_mu);
         pthread_mutex_destroy(&runtime->servers_mu);
@@ -3607,6 +3701,7 @@ int ns_runtime_start(NsRuntime **runtime_out, NsConfig *cfg, NsLogger *logger,
         ns_worker_pool_shutdown(&runtime->client_pool);
         close(runtime->client_listen_fd);
         close(runtime->ss_listen_fd);
+        pthread_mutex_destroy(&runtime->active_users_mu);
         pthread_mutex_destroy(&runtime->exec_mu);
         pthread_mutex_destroy(&runtime->pending_mu);
         pthread_mutex_destroy(&runtime->servers_mu);
@@ -3664,6 +3759,7 @@ void ns_runtime_stop(NsRuntime *runtime) {
     }
     pthread_mutex_destroy(&runtime->pending_mu);
     pthread_mutex_destroy(&runtime->servers_mu);
+    pthread_mutex_destroy(&runtime->active_users_mu);
     pthread_mutex_destroy(&runtime->exec_mu);
     pthread_rwlock_destroy(&runtime->state_lock);
     ns_runtime_free_struct(runtime);

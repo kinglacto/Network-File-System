@@ -1,0 +1,58 @@
+2025-11-18T17:27:54.834Z [INFO] Starting client (ns=127.0.0.1:7000)
+2025-11-18T17:27:54.834Z [INFO] Connected to NS 127.0.0.1:7000 (fd=4)
+2025-11-18T17:58:42.169Z [INFO] Starting client (ns=127.0.0.1:7000)
+2025-11-18T17:58:42.169Z [INFO] Connected to NS 127.0.0.1:7000 (fd=4)
+2025-11-18T17:58:50.167Z [INFO] TX fd=4 peer=127.0.0.1:7000 opcode=0x0002 flags=0x0001 len=8 corr=a93132d07d32405fb8d8dc982d39ad06
+2025-11-18T17:58:50.167Z [INFO] RX fd=4 opcode=0x0002 flags=0x0002 len=10 corr=a93132d07d32405fb8d8dc982d39ad06
+2025-11-18T17:58:52.314Z [INFO] TX fd=4 peer=127.0.0.1:7000 opcode=0x0005 flags=0x0001 len=0 corr=59e3acce473f495b906fb61693e74ffc
+2025-11-18T17:58:52.314Z [INFO] RX fd=4 opcode=0x0005 flags=0x0002 len=50 corr=59e3acce473f495b906fb61693e74ffc
+2025-11-18T18:37:59.581Z [INFO] Starting client (ns=127.0.0.1:7000)
+2025-11-18T18:37:59.581Z [INFO] Connected to NS 127.0.0.1:7000 (fd=4)
+2025-11-18T19:03:36.587Z [INFO] TX fd=4 peer=127.0.0.1:7000 opcode=0x0002 flags=0x0001 len=8 corr=724ad98ecf024ad3b1dca84da2fc3439
+2025-11-18T19:03:36.587Z [INFO] RX fd=4 opcode=0x0002 flags=0x0002 len=10 corr=724ad98ecf024ad3b1dca84da2fc3439
+2025-11-18T19:03:38.389Z [INFO] TX fd=4 peer=127.0.0.1:7000 opcode=0x0005 flags=0x0001 len=0 corr=96d60cd65ecd452fa9e32d562e3f91ca
+2025-11-18T19:03:38.389Z [INFO] RX fd=4 opcode=0x0005 flags=0x0002 len=92 corr=96d60cd65ecd452fa9e32d562e3f91ca
+2025-11-18T19:03:42.252Z [INFO] TX fd=4 peer=127.0.0.1:7000 opcode=0x0022 flags=0x0001 len=9 corr=29909672aa5e48709bafe0978d033001
+2025-11-18T19:03:42.293Z [INFO] RX fd=4 opcode=0x0022 flags=0x0002 len=39 corr=29909672aa5e48709bafe0978d033001
+2025-11-18T19:03:42.293Z [INFO] Connected to storage server 127.0.0.1:7301 (fd=5)
+2025-11-18T19:03:42.293Z [INFO] TX fd=5 peer=127.0.0.1:7301 opcode=0x0202 flags=0x0001 len=41 corr=81560567c7874e9c97cda8f54147edec
+2025-11-18T19:03:42.293Z [INFO] RX fd=5 opcode=0x0202 flags=0x0006 len=22 corr=81560567c7874e9c97cda8f54147edec
+2025-11-18T19:03:47.815Z [INFO] TX fd=4 peer=127.0.0.1:7000 opcode=0x0022 flags=0x0001 len=9 corr=00c43f8dbe03464cad65eac2c8c4dad1
+2025-11-18T19:03:47.856Z [INFO] RX fd=4 opcode=0x0022 flags=0x0002 len=39 corr=00c43f8dbe03464cad65eac2c8c4dad1
+2025-11-18T19:03:47.857Z [INFO] Connected to storage server 127.0.0.1:7301 (fd=5)
+2025-11-18T19:03:47.857Z [INFO] TX fd=5 peer=127.0.0.1:7301 opcode=0x0202 flags=0x0001 len=41 corr=d665365767f64a7ab55fea9c509b0924
+2025-11-18T19:03:47.857Z [INFO] RX fd=5 opcode=0x0202 flags=0x0002 len=6 corr=d665365767f64a7ab55fea9c509b0924
+2025-11-18T19:04:11.922Z [INFO] TX fd=5 peer=127.0.0.1:7301 opcode=0x0203 flags=0x0001 len=18 corr=d665365767f64a7ab55fea9c509b0924
+2025-11-18T19:04:11.964Z [INFO] RX fd=5 opcode=0x0203 flags=0x0002 len=6 corr=d665365767f64a7ab55fea9c509b0924
+2025-11-18T19:04:13.502Z [INFO] TX fd=5 peer=127.0.0.1:7301 opcode=0x0204 flags=0x0001 len=0 corr=d665365767f64a7ab55fea9c509b0924
+2025-11-18T19:04:13.502Z [INFO] RX fd=5 opcode=0x0204 flags=0x0006 len=23 corr=d665365767f64a7ab55fea9c509b0924
+2025-11-18T19:04:53.869Z [INFO] TX fd=4 peer=127.0.0.1:7000 opcode=0x0022 flags=0x0001 len=9 corr=95c95838f8c14175ae0a952b04603117
+2025-11-18T19:04:53.910Z [INFO] RX fd=4 opcode=0x0022 flags=0x0002 len=39 corr=95c95838f8c14175ae0a952b04603117
+2025-11-18T19:04:53.910Z [INFO] Connected to storage server 127.0.0.1:7301 (fd=5)
+2025-11-18T19:04:53.910Z [INFO] TX fd=5 peer=127.0.0.1:7301 opcode=0x0202 flags=0x0001 len=41 corr=189ed7adb8674fff9bcded422a4dc3ad
+2025-11-18T19:04:53.910Z [INFO] RX fd=5 opcode=0x0202 flags=0x0002 len=6 corr=189ed7adb8674fff9bcded422a4dc3ad
+2025-11-18T19:05:02.437Z [INFO] TX fd=5 peer=127.0.0.1:7301 opcode=0x0203 flags=0x0001 len=18 corr=189ed7adb8674fff9bcded422a4dc3ad
+2025-11-18T19:05:02.478Z [INFO] RX fd=5 opcode=0x0203 flags=0x0006 len=25 corr=189ed7adb8674fff9bcded422a4dc3ad
+2025-11-18T19:05:28.413Z [INFO] TX fd=4 peer=127.0.0.1:7000 opcode=0x0022 flags=0x0001 len=9 corr=3bce24e967a0454c85ede6b7a3444991
+2025-11-18T19:05:28.454Z [INFO] RX fd=4 opcode=0x0022 flags=0x0002 len=39 corr=3bce24e967a0454c85ede6b7a3444991
+2025-11-18T19:05:28.454Z [INFO] Connected to storage server 127.0.0.1:7301 (fd=5)
+2025-11-18T19:05:28.454Z [INFO] TX fd=5 peer=127.0.0.1:7301 opcode=0x0202 flags=0x0001 len=41 corr=eaff49083bf746d39bf3cbed6f57bff7
+2025-11-18T19:05:28.454Z [INFO] RX fd=5 opcode=0x0202 flags=0x0002 len=6 corr=eaff49083bf746d39bf3cbed6f57bff7
+2025-11-18T19:05:32.422Z [INFO] TX fd=5 peer=127.0.0.1:7301 opcode=0x0203 flags=0x0001 len=18 corr=eaff49083bf746d39bf3cbed6f57bff7
+2025-11-18T19:05:32.463Z [INFO] RX fd=5 opcode=0x0203 flags=0x0002 len=6 corr=eaff49083bf746d39bf3cbed6f57bff7
+2025-11-18T19:05:39.881Z [INFO] TX fd=5 peer=127.0.0.1:7301 opcode=0x0204 flags=0x0001 len=0 corr=eaff49083bf746d39bf3cbed6f57bff7
+2025-11-18T19:05:39.886Z [INFO] RX fd=5 opcode=0x0204 flags=0x0002 len=8 corr=eaff49083bf746d39bf3cbed6f57bff7
+2025-11-18T19:05:42.641Z [INFO] TX fd=4 peer=127.0.0.1:7000 opcode=0x0021 flags=0x0001 len=7 corr=9defbcf4e0934390bb876d4ba986801a
+2025-11-18T19:05:42.682Z [INFO] RX fd=4 opcode=0x0021 flags=0x0002 len=38 corr=9defbcf4e0934390bb876d4ba986801a
+2025-11-18T19:05:42.682Z [INFO] Connected to storage server 127.0.0.1:7301 (fd=5)
+2025-11-18T19:05:42.682Z [INFO] TX fd=5 peer=127.0.0.1:7301 opcode=0x0201 flags=0x0001 len=36 corr=6b8c92ddfb9d4ceaa4fda1ad4d409344
+2025-11-18T19:05:42.682Z [INFO] RX fd=5 opcode=0x0201 flags=0x000a len=14 corr=6b8c92ddfb9d4ceaa4fda1ad4d409344
+2025-11-18T19:05:42.682Z [INFO] RX fd=5 opcode=0x0201 flags=0x000a len=23 corr=6b8c92ddfb9d4ceaa4fda1ad4d409344
+2025-11-18T19:05:42.685Z [INFO] RX fd=5 opcode=0x0201 flags=0x0002 len=8 corr=6b8c92ddfb9d4ceaa4fda1ad4d409344
+2025-11-18T19:05:42.685Z [INFO] READ a.txt version=6 complete
+2025-11-18T19:27:10.814Z [INFO] Starting client (ns=127.0.0.1:7000)
+2025-11-18T19:27:10.814Z [INFO] Connected to NS 127.0.0.1:7000 (fd=4)
+2025-11-18T19:27:15.162Z [INFO] TX fd=4 peer=127.0.0.1:7000 opcode=0x0002 flags=0x0001 len=8 corr=85beca16623f428ab981191f0989f82a
+2025-11-18T19:27:15.162Z [INFO] RX fd=4 opcode=0x0002 flags=0x0002 len=10 corr=85beca16623f428ab981191f0989f82a
+2025-11-18T19:27:36.287Z [INFO] TX fd=4 peer=127.0.0.1:7000 opcode=0x0002 flags=0x0001 len=7 corr=d463f26d15a54583bb59ffe0c2974820
+2025-11-18T19:27:36.328Z [INFO] RX fd=4 opcode=0x0002 flags=0x0006 len=50 corr=d463f26d15a54583bb59ffe0c2974820

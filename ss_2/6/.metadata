@@ -1,0 +1,12 @@
+{
+  "file_id": 6,
+  "filename": "a.txt",
+  "owner": "bob",
+  "size_bytes": 33,
+  "word_count": 5,
+  "char_count": 33,
+  "created_unix": 1763492255,
+  "updated_unix": 1763492739,
+  "last_access_unix": 1763492742,
+  "version": 6
+}

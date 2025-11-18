@@ -97,6 +97,7 @@ message AccessRecord { uint64 file_id = 1; uint64 user_id = 2; bool can_write = 
   - `struct FileEntry { uint64_t file_id; char filename[FILENAME_MAX]; uint64_t owner_user_id; uint64_t version; Nfs__FileSummary summary; UT_hash_handle by_id; UT_hash_handle by_name; }`.
   - `struct AccessEntry { uint64_t file_id; uint64_t user_id; bool can_write; UT_hash_handle by_file; UT_hash_handle by_user; }`.
   - Runtime-only `NsFileLocation` hash map: `file_locations_by_id[file_id] -> server_id`. This lives outside the persistent catalog and is rebuilt whenever an SS registers (`OP_SS_LIST_FILES`) and whenever CREATE/DELETE succeed.
+  - Runtime-only `NsActiveUser` hash: `active_users[user_id] -> NsConn*`, guarding single active login per account (enforced by connection address/port).
   - `struct TicketRecord { uuid_t corr_id; uint64_t file_id; uint64_t user_id; enum TicketType type; time_t expires_at; uint64_t version_hint; UT_hash_handle hh; }` (helps detect replay or double-issue).
 - Synchronization model:
   - `pthread_rwlock_t state_lock` protects the persistent catalog (users/files/ACLs).
@@ -107,7 +108,7 @@ message AccessRecord { uint64 file_id = 1; uint64 user_id = 2; bool can_write = 
 | Opcode | Flow |
 | --- | --- |
 | `OP_REGISTER` | Client worker validates username uniqueness (`users_lock` shared). On success allocate new `user_id`, update in-memory table, append `add_user` journal entry, reply with `user_id`. |
-| `OP_LOGIN` | Validate username exists; bind connection to `user_id`, stamp `login_expiry`, reply with expiry. |
+| `OP_LOGIN` | Validate username exists; reject if `user_id` already has an active session (based on the peer IP/port recorded in `NsActiveUser`, returning `ALREADY_LOGGED_IN`). Otherwise bind connection to `user_id`, stamp `login_expiry`, record the session in `active_users`, reply with expiry. |
 | `OP_VIEW` | Determine scope via flags. Build file list from catalog: `VIEW_ALL` uses all filenames, otherwise filter by ACL table + ownership. Responses are assembled on demand from the catalog tables. |
 | `OP_INFO` | Lookup `FileEntry` by filename; gather `summary` + ACL lists (`readers`, `writers`) from `AccessEntry`; respond. |
 | `OP_LIST_USERS` | Iterate `UserEntry` hash into response; consider pagination (not required now). |

@@ -1,2 +1,11 @@
 {"ts":1763479671,"op":"add_user","user_id":1,"username":"yashas"}
 {"ts":1763479684,"op":"add_file","file_id":1,"filename":"file.txt","owner_user_id":1,"owner":"yashas"}
+{"ts":1763488746,"op":"add_user","user_id":2,"username":"alice"}
+{"ts":1763489350,"op":"add_file","file_id":2,"filename":"test.txt","owner_user_id":2,"owner":"alice"}
+{"ts":1763490162,"op":"add_file","file_id":3,"filename":"test1.txt","owner_user_id":2,"owner":"alice"}
+{"ts":1763490326,"op":"delete_file","file_id":2}
+{"ts":1763490331,"op":"add_file","file_id":4,"filename":"test.txt","owner_user_id":2,"owner":"alice"}
+{"ts":1763491683,"op":"add_file","file_id":5,"filename":"command.txt","owner_user_id":2,"owner":"alice"}
+{"ts":1763492240,"op":"add_user","user_id":3,"username":"bob"}
+{"ts":1763492255,"op":"add_file","file_id":6,"filename":"a.txt","owner_user_id":3,"owner":"bob"}
+{"ts":1763492601,"op":"set_acl","file_id":6,"user_id":1,"can_write":1}

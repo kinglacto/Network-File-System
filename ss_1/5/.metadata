@@ -1,0 +1,12 @@
+{
+  "file_id": 5,
+  "filename": "command.txt",
+  "owner": "alice",
+  "size_bytes": 35,
+  "word_count": 8,
+  "char_count": 35,
+  "created_unix": 1763491683,
+  "updated_unix": 1763491693,
+  "last_access_unix": 1763491693,
+  "version": 2
+}

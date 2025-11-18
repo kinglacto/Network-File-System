@@ -70,6 +70,10 @@ int ss_net_listen(const char *addr, uint16_t port, int backlog) {
             close(fd);
             continue;
         }
+#ifdef SO_NOSIGPIPE
+        int nosig = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
         listen_fd = fd;
         break;
     }
@@ -115,6 +119,10 @@ int ss_net_connect(const char *addr, uint16_t port, int timeout_ms) {
             if (timeout_ms > 0) {
                 set_nonblocking(fd, 0);
             }
+#ifdef SO_NOSIGPIPE
+            int nosig = 1;
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
             sock = fd;
             break;
         } else if (rc < 0 && errno == EINPROGRESS && timeout_ms > 0) {
@@ -151,6 +159,10 @@ int ss_net_accept(int listen_fd, char *ip_buf, size_t ip_buf_len, uint16_t *port
     if (fd < 0) {
         return -1;
     }
+#ifdef SO_NOSIGPIPE
+    int nosig = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
     if (ip_buf && ip_buf_len > 0) {
         void *src = NULL;
         if (addr.ss_family == AF_INET) {
