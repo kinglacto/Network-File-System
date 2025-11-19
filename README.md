@@ -172,3 +172,8 @@ cd c_1
    ```
 
 > **Important:** Never reuse a working directory or a client/control port pair between two storage servers. Each process owns its directory and ports for the lifetime of the run.
+
+
+> **NOTE**:
+- only .txt files are supported.
+- file name cannot have double/single quotes.

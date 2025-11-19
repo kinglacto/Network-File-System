@@ -29,7 +29,8 @@ static uint32_t status_code(const Nfs__Status *status, const char **msg_out);
 static void print_ss_error(const char *op, uint32_t code, const char *msg);
 static int buffer_append_checked(Buffer *buf, const uint8_t *chunk, size_t len,
                                  const char *op, const char *subject);
-static void report_stream_failure(const char *op, const char *subject, int err, ClientLogger *logger);
+static void report_io_failure(const char *op, const char *subject, const char *phase, int err,
+                              ClientLogger *logger);
 
 static int connect_to_peer(const char *host, uint32_t port, ClientLogger *logger) {
     if (!host || port == 0 || port > 65535) {
@@ -111,17 +112,19 @@ static int buffer_append_checked(Buffer *buf, const uint8_t *chunk, size_t len,
     return 0;
 }
 
-static void report_stream_failure(const char *op, const char *subject, int err, ClientLogger *logger) {
+static void report_io_failure(const char *op, const char *subject, const char *phase, int err,
+                              ClientLogger *logger) {
     const char *err_str = strerror(err);
+    const char *stage = phase && phase[0] ? phase : "operation";
     if (subject && subject[0]) {
-        fprintf(stderr, "%s %s interrupted: %s\n", op, subject, err_str);
+        fprintf(stderr, "%s %s %s failed: %s\n", op, subject, stage, err_str);
         if (logger) {
-            LOG_ERROR(logger, "%s %s interrupted: %s", op, subject, err_str);
+            LOG_ERROR(logger, "%s %s %s failed: %s", op, subject, stage, err_str);
         }
     } else {
-        fprintf(stderr, "%s interrupted: %s\n", op, err_str);
+        fprintf(stderr, "%s %s failed: %s\n", op, stage, err_str);
         if (logger) {
-            LOG_ERROR(logger, "%s interrupted: %s", op, err_str);
+            LOG_ERROR(logger, "%s %s failed: %s", op, stage, err_str);
         }
     }
 }
@@ -151,7 +154,7 @@ int ss_do_read(const Nfs__Ticket *ticket, ClientLogger *logger, const char *file
         uint8_t *payload = NULL;
         if (transport_recv(fd, &hdr, &payload, logger) != 0) {
             int err = errno;
-            report_stream_failure("READ", filename, err, logger);
+            report_io_failure("READ", filename, "stream", err, logger);
             rc = -1;
             break;
         }
@@ -235,7 +238,7 @@ int ss_do_stream(const Nfs__Ticket *ticket, ClientLogger *logger, const char *fi
         uint8_t *payload = NULL;
         if (transport_recv(fd, &hdr, &payload, logger) != 0) {
             int err = errno;
-            report_stream_failure("STREAM", filename, err, logger);
+            report_io_failure("STREAM", filename, "stream", err, logger);
             rc = -1;
             break;
         }
@@ -277,11 +280,14 @@ int ss_do_stream(const Nfs__Ticket *ticket, ClientLogger *logger, const char *fi
     return rc;
 }
 
-int ss_do_write(const Nfs__Ticket *ticket, ClientLogger *logger, const char *filename, uint32_t sentence_no) {
-    (void)filename;
+int ss_do_write(const Nfs__Ticket *ticket, ClientLogger *logger, const char *filename,
+                uint32_t sentence_no) {
     if (!ticket || !logger) return -1;
     int fd = connect_to_peer(ticket->server_addr, ticket->server_port, logger);
-    if (fd < 0) return -1;
+    if (fd < 0) {
+        report_io_failure("WRITE", filename, "connect", errno, logger);
+        return -1;
+    }
     uint8_t corr_id[16];
     if (uuid_v4(corr_id) != 0) {
         close(fd);
@@ -293,13 +299,18 @@ int ss_do_write(const Nfs__Ticket *ticket, ClientLogger *logger, const char *fil
     begin.expected_version = ticket->version;
     char peer[160];
     snprintf(peer, sizeof(peer), "%s:%u", ticket->server_addr, (unsigned)ticket->server_port);
-    if (transport_send_proto(fd, OP_CLIENT_WRITE_BEGIN, NFS_FLAG_REQ, corr_id, &begin.base, logger, peer) != 0) {
+    if (transport_send_proto(fd, OP_CLIENT_WRITE_BEGIN, NFS_FLAG_REQ, corr_id, &begin.base,
+                             logger, peer) != 0) {
+        int err = errno;
+        report_io_failure("WRITE", filename, "begin send", err, logger);
         close(fd);
         return -1;
     }
     NfsFrameHeader hdr;
     uint8_t *payload = NULL;
     if (transport_recv(fd, &hdr, &payload, logger) != 0) {
+        int err = errno;
+        report_io_failure("WRITE", filename, "begin recv", err, logger);
         close(fd);
         return -1;
     }
@@ -317,12 +328,13 @@ int ss_do_write(const Nfs__Ticket *ticket, ClientLogger *logger, const char *fil
     }
     const char *msg = NULL;
     uint32_t code = status_code(begin_resp->status, &msg);
-    nfs__client_write_begin_resp__free_unpacked(begin_resp, NULL);
     if (code != ERR_OK) {
         print_ss_error("WRITE begin", code, msg);
+        nfs__client_write_begin_resp__free_unpacked(begin_resp, NULL);
         close(fd);
         return -1;
     }
+    nfs__client_write_begin_resp__free_unpacked(begin_resp, NULL);
     printf("Sentence locked. Enter '<word_index> <content>' per line, ETIRW to commit.\n");
     char line[2048];
     while (1) {
@@ -352,11 +364,16 @@ int ss_do_write(const Nfs__Ticket *ticket, ClientLogger *logger, const char *fil
         Nfs__ClientWriteApplyReq apply = NFS__CLIENT_WRITE_APPLY_REQ__INIT;
         apply.word_index = idx;
         apply.content = (char *)content;
-        if (transport_send_proto(fd, OP_CLIENT_WRITE_APPLY, NFS_FLAG_REQ, corr_id, &apply.base, logger, peer) != 0) {
+        if (transport_send_proto(fd, OP_CLIENT_WRITE_APPLY, NFS_FLAG_REQ, corr_id, &apply.base,
+                                 logger, peer) != 0) {
+            int err = errno;
+            report_io_failure("WRITE", filename, "apply send", err, logger);
             close(fd);
             return -1;
         }
         if (transport_recv(fd, &hdr, &payload, logger) != 0) {
+            int err = errno;
+            report_io_failure("WRITE", filename, "apply recv", err, logger);
             close(fd);
             return -1;
         }
@@ -373,19 +390,25 @@ int ss_do_write(const Nfs__Ticket *ticket, ClientLogger *logger, const char *fil
             return -1;
         }
         code = status_code(apply_resp->status, &msg);
-        nfs__client_write_apply_resp__free_unpacked(apply_resp, NULL);
         if (code != ERR_OK) {
             print_ss_error("WRITE apply", code, msg);
+            nfs__client_write_apply_resp__free_unpacked(apply_resp, NULL);
             close(fd);
             return -1;
         }
+        nfs__client_write_apply_resp__free_unpacked(apply_resp, NULL);
     }
     Nfs__ClientWriteCommitReq commit = NFS__CLIENT_WRITE_COMMIT_REQ__INIT;
-    if (transport_send_proto(fd, OP_CLIENT_WRITE_COMMIT, NFS_FLAG_REQ, corr_id, &commit.base, logger, peer) != 0) {
+    if (transport_send_proto(fd, OP_CLIENT_WRITE_COMMIT, NFS_FLAG_REQ, corr_id, &commit.base,
+                             logger, peer) != 0) {
+        int err = errno;
+        report_io_failure("WRITE", filename, "commit send", err, logger);
         close(fd);
         return -1;
     }
     if (transport_recv(fd, &hdr, &payload, logger) != 0) {
+        int err = errno;
+        report_io_failure("WRITE", filename, "commit recv", err, logger);
         close(fd);
         return -1;
     }
@@ -541,7 +564,7 @@ int ss_checkpoint_view(const Nfs__Ticket *ticket, ClientLogger *logger, const ch
         uint8_t *payload = NULL;
         if (transport_recv(fd, &hdr, &payload, logger) != 0) {
             int err = errno;
-            report_stream_failure("VIEWCHECKPOINT", filename, err, logger);
+            report_io_failure("VIEWCHECKPOINT", filename, "stream", err, logger);
             rc = -1;
             break;
         }

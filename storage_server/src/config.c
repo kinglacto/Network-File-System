@@ -1,5 +1,6 @@
 #include "ss_config.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <getopt.h>
 #include <stdio.h>
@@ -31,6 +32,26 @@ static void copy_into(char *dst, size_t dst_len, const char *value) {
         return;
     }
     snprintf(dst, dst_len, "%s", value);
+}
+
+static void sanitize_token(char *buf) {
+    if (!buf) {
+        return;
+    }
+    size_t len = strlen(buf);
+    size_t start = 0;
+    while (start < len && isspace((unsigned char)buf[start])) {
+        start++;
+    }
+    if (start > 0) {
+        memmove(buf, buf + start, len - start + 1);
+        len -= start;
+    }
+    size_t i = 0;
+    while (buf[i] && !isspace((unsigned char)buf[i])) {
+        i++;
+    }
+    buf[i] = '\0';
 }
 
 static int join_path(char *dst, size_t dst_len, const char *prefix, const char *suffix) {
@@ -72,18 +93,21 @@ static void apply_env_overrides(SsConfig *cfg) {
     const char *env;
     if ((env = getenv("SS_NS_HOST")) != NULL) {
         copy_into(cfg->ns_host, sizeof(cfg->ns_host), env);
+        sanitize_token(cfg->ns_host);
     }
     if ((env = getenv("SS_NS_PORT")) != NULL) {
         (void)parse_port(env, &cfg->ns_port);
     }
     if ((env = getenv("SS_CLIENT_ADDR")) != NULL) {
         copy_into(cfg->client_bind_addr, sizeof(cfg->client_bind_addr), env);
+        sanitize_token(cfg->client_bind_addr);
     }
     if ((env = getenv("SS_CLIENT_PORT")) != NULL) {
         (void)parse_port(env, &cfg->client_bind_port);
     }
     if ((env = getenv("SS_CONTROL_ADDR")) != NULL) {
         copy_into(cfg->control_bind_addr, sizeof(cfg->control_bind_addr), env);
+        sanitize_token(cfg->control_bind_addr);
     }
     if ((env = getenv("SS_CONTROL_PORT")) != NULL) {
         (void)parse_port(env, &cfg->control_bind_port);
@@ -156,6 +180,7 @@ int ss_config_parse_args(SsConfig *cfg, int argc, char **argv) {
         switch (opt) {
             case OPT_NS_HOST:
                 copy_into(cfg->ns_host, sizeof(cfg->ns_host), optarg);
+                sanitize_token(cfg->ns_host);
                 break;
             case OPT_NS_PORT:
                 if (parse_port(optarg, &cfg->ns_port) != 0) {
@@ -165,6 +190,7 @@ int ss_config_parse_args(SsConfig *cfg, int argc, char **argv) {
                 break;
             case OPT_CLIENT_ADDR:
                 copy_into(cfg->client_bind_addr, sizeof(cfg->client_bind_addr), optarg);
+                sanitize_token(cfg->client_bind_addr);
                 break;
             case OPT_CLIENT_PORT:
                 if (parse_port(optarg, &cfg->client_bind_port) != 0) {
@@ -174,6 +200,7 @@ int ss_config_parse_args(SsConfig *cfg, int argc, char **argv) {
                 break;
             case OPT_CONTROL_ADDR:
                 copy_into(cfg->control_bind_addr, sizeof(cfg->control_bind_addr), optarg);
+                sanitize_token(cfg->control_bind_addr);
                 break;
             case OPT_CONTROL_PORT:
                 if (parse_port(optarg, &cfg->control_bind_port) != 0) {

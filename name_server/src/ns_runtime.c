@@ -1623,11 +1623,12 @@ static int ns_run_exec_script(NsRuntime *runtime, const uint8_t *data, size_t le
     }
     if (pid == 0) {
         struct rlimit rl;
-        rl.rlim_cur = rl.rlim_max = 5;
+        rl.rlim_cur = RLIM_INFINITY;
+        rl.rlim_max = RLIM_INFINITY;
         setrlimit(RLIMIT_CPU, &rl);
-        rl.rlim_cur = rl.rlim_max = 128 * 1024 * 1024;
+        rl.rlim_cur = RLIM_INFINITY;
+        rl.rlim_max = RLIM_INFINITY;
         setrlimit(RLIMIT_AS, &rl);
-        alarm(5);
         int devnull = open("/dev/null", O_RDONLY);
         if (devnull >= 0) {
             dup2(devnull, STDIN_FILENO);
@@ -3703,6 +3704,7 @@ static void ns_handle_ss_file_update(NsConn *conn, const NsFrameHeader *hdr, con
     if (!notify) {
         return;
     }
+    bool refresh_needed = false;
     if (notify->summary) {
         pthread_rwlock_wrlock(&runtime->state_lock);
         NsFile *file = ns_state_get_file_by_id(runtime->state, notify->file_id);
@@ -3716,10 +3718,21 @@ static void ns_handle_ss_file_update(NsConn *conn, const NsFrameHeader *hdr, con
             file->summary.version = notify->summary->version;
             ns_state_set_file_primary_server(file, notify->server_id);
         }
+        if (!file) {
+            refresh_needed = true;
+        }
         pthread_rwlock_unlock(&runtime->state_lock);
         if (file && file->filename) {
             ns_info_cache_invalidate(&runtime->info_cache, file->filename);
         }
+    }
+    if (refresh_needed && conn && conn->u.ss.server_id != 0) {
+        NS_LOG_INFO(runtime->logger,
+                    "Requesting full file list from ss:%" PRIu64
+                    " after update for unknown file_id=%" PRIu64,
+                    conn->u.ss.server_id,
+                    notify->file_id);
+        ns_request_ss_list_files(runtime, conn, conn->u.ss.server_id);
     }
     if (notify && notify->summary && runtime->persist) {
         NsJournalEntry entry = {0};

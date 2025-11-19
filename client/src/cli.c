@@ -8,6 +8,7 @@
 
 #include "nfs.pb-c.h"
 
+#include <errno.h>
 #include <stdbool.h>
 #include <ctype.h>
 #include <inttypes.h>
@@ -57,6 +58,13 @@ static void cli_error(const char *op, uint32_t code, const char *msg, FILE *stre
     fprintf(stream, "%s failed: %s\n", op, buf);
 }
 
+static void report_ns_error(const char *op, const char *phase, int err) {
+    if (!phase || !phase[0]) {
+        phase = "request";
+    }
+    fprintf(stderr, "%s %s failed: %s\n", op, phase, strerror(err));
+}
+
 static int ensure_logged_in(CliContext *ctx, const char *op) {
     if (session_is_logged_in(ctx->session)) {
         return 0;
@@ -66,14 +74,22 @@ static int ensure_logged_in(CliContext *ctx, const char *op) {
 }
 
 static void format_time_field(int64_t ts, char *buf, size_t len) {
+    if (!buf || len == 0) {
+        return;
+    }
     if (ts <= 0) {
         snprintf(buf, len, "n/a");
         return;
     }
-    time_t t = (time_t)ts;
+    const int64_t offset = 19800; /* UTC+5:30 for IST */
+    int64_t adjusted = ts + offset;
+    time_t t = (time_t)adjusted;
     struct tm tm;
-    gmtime_r(&t, &tm);
-    strftime(buf, len, "%Y-%m-%d %H:%M:%S", &tm);
+    if (!gmtime_r(&t, &tm)) {
+        snprintf(buf, len, "n/a");
+        return;
+    }
+    strftime(buf, len, "%Y-%m-%d %I:%M:%S %p IST", &tm);
 }
 
 static void print_file_summary(const Nfs__FileSummary *f, bool long_format) {
@@ -120,13 +136,36 @@ static void print_status_result(const char *op, const Nfs__Status *status) {
     }
 }
 
+static bool filename_valid(const char *filename, bool require_txt, const char **reason) {
+    if (reason) {
+        *reason = NULL;
+    }
+    if (!filename || filename[0] == '\0') {
+        if (reason) *reason = "Filename is empty";
+        return false;
+    }
+    if (strchr(filename, '\'') || strchr(filename, '"')) {
+        if (reason) *reason = "Filename cannot contain single or double quotes";
+        return false;
+    }
+    if (require_txt) {
+        size_t len = strlen(filename);
+        if (len < 4 || strcmp(filename + len - 4, ".txt") != 0) {
+            if (reason) *reason = "Filename must end with .txt";
+            return false;
+        }
+    }
+    return true;
+}
+
 static int handle_register(CliContext *ctx, const char *username) {
     Nfs__RegisterReq req = NFS__REGISTER_REQ__INIT;
     req.username = (char *)username;
     NfsFrameHeader hdr;
     uint8_t *payload = NULL;
     if (ns_request(ctx->session, OP_REGISTER, &req.base, &hdr, &payload) != 0) {
-        perror("register");
+        int err = errno;
+        report_ns_error("REGISTER", "request", err);
         return -1;
     }
     Nfs__RegisterResp *resp = nfs__register_resp__unpack(NULL, hdr.payload_len, payload);
@@ -152,7 +191,8 @@ static int handle_login(CliContext *ctx, const char *username) {
     NfsFrameHeader hdr;
     uint8_t *payload = NULL;
     if (ns_request(ctx->session, OP_LOGIN, &req.base, &hdr, &payload) != 0) {
-        perror("login");
+        int err = errno;
+        report_ns_error("LOGIN", "request", err);
         return -1;
     }
     Nfs__LoginResp *resp = nfs__login_resp__unpack(NULL, hdr.payload_len, payload);
@@ -181,11 +221,18 @@ static int handle_login(CliContext *ctx, const char *username) {
 static int handle_view(CliContext *ctx, bool view_all, bool long_format) {
     if (ensure_logged_in(ctx, "VIEW") != 0) return -1;
     Nfs__ViewReq req = NFS__VIEW_REQ__INIT;
-    req.view_flags = view_all ? 0x1 : 0;
+    req.view_flags = 0;
+    if (view_all) {
+        req.view_flags |= 0x1;  // VIEW_ALL
+    }
+    if (long_format) {
+        req.view_flags |= 0x2;  // VIEW_LONG
+    }
     NfsFrameHeader hdr;
     uint8_t *payload = NULL;
     if (ns_request(ctx->session, OP_VIEW, &req.base, &hdr, &payload) != 0) {
-        perror("view");
+        int err = errno;
+        report_ns_error("VIEW", "request", err);
         return -1;
     }
     Nfs__ViewResp *resp = nfs__view_resp__unpack(NULL, hdr.payload_len, payload);
@@ -217,7 +264,8 @@ static int handle_list_users(CliContext *ctx) {
     NfsFrameHeader hdr;
     uint8_t *payload = NULL;
     if (ns_request(ctx->session, OP_LIST_USERS, &req.base, &hdr, &payload) != 0) {
-        perror("list");
+        int err = errno;
+        report_ns_error("LIST", "request", err);
         return -1;
     }
     Nfs__ListUsersResp *resp = nfs__list_users_resp__unpack(NULL, hdr.payload_len, payload);
@@ -255,7 +303,8 @@ static int handle_info(CliContext *ctx, const char *filename) {
     NfsFrameHeader hdr;
     uint8_t *payload = NULL;
     if (ns_request(ctx->session, OP_INFO, &req.base, &hdr, &payload) != 0) {
-        perror("info");
+        int err = errno;
+        report_ns_error("INFO", "request", err);
         return -1;
     }
     Nfs__InfoResp *resp = nfs__info_resp__unpack(NULL, hdr.payload_len, payload);
@@ -280,12 +329,18 @@ static int handle_info(CliContext *ctx, const char *filename) {
 
 static int handle_create(CliContext *ctx, const char *filename) {
     if (ensure_logged_in(ctx, "CREATE") != 0) return -1;
+    const char *reason = NULL;
+    if (!filename_valid(filename, true, &reason)) {
+        fprintf(stderr, "CREATE rejected: %s\n", reason ? reason : "invalid filename");
+        return -1;
+    }
     Nfs__CreateReq req = NFS__CREATE_REQ__INIT;
     req.filename = (char *)filename;
     NfsFrameHeader hdr;
     uint8_t *payload = NULL;
     if (ns_request(ctx->session, OP_CREATE, &req.base, &hdr, &payload) != 0) {
-        perror("create");
+        int err = errno;
+        report_ns_error("CREATE", "request", err);
         return -1;
     }
     Nfs__CreateResp *resp = nfs__create_resp__unpack(NULL, hdr.payload_len, payload);
@@ -312,7 +367,8 @@ static int handle_delete(CliContext *ctx, const char *filename) {
     NfsFrameHeader hdr;
     uint8_t *payload = NULL;
     if (ns_request(ctx->session, OP_DELETE, &req.base, &hdr, &payload) != 0) {
-        perror("delete");
+        int err = errno;
+        report_ns_error("DELETE", "request", err);
         return -1;
     }
     Nfs__DeleteResp *resp = nfs__delete_resp__unpack(NULL, hdr.payload_len, payload);
@@ -338,7 +394,8 @@ static int handle_access(CliContext *ctx, bool add, bool write, const char *file
         req.target_user = (char *)user;
         req.mode = write ? NFS__ACCESS_MODE__WRITE : NFS__ACCESS_MODE__READ;
         if (ns_request(ctx->session, OP_ADD_ACCESS, &req.base, &hdr, &payload) != 0) {
-            perror("addaccess");
+            int err = errno;
+            report_ns_error("ADDACCESS", "request", err);
             return -1;
         }
     } else {
@@ -346,7 +403,8 @@ static int handle_access(CliContext *ctx, bool add, bool write, const char *file
         req.filename = (char *)filename;
         req.target_user = (char *)user;
         if (ns_request(ctx->session, OP_REM_ACCESS, &req.base, &hdr, &payload) != 0) {
-            perror("remaccess");
+            int err = errno;
+            report_ns_error("REMACCESS", "request", err);
             return -1;
         }
     }
@@ -359,8 +417,15 @@ static int handle_access(CliContext *ctx, bool add, bool write, const char *file
     const char *msg = NULL;
     uint32_t code = status_code(resp->status, &msg);
     if (code == ERR_OK) {
-        printf("%s access %s for %s\n", add ? "Added" : "Removed",
-               write && add ? "write" : "read", user);
+        if (add) {
+            if (write) {
+                printf("Granted WRITE access (includes READ) to %s\n", user);
+            } else {
+                printf("Granted READ access to %s\n", user);
+            }
+        } else {
+            printf("Revoked all access (read & write) from %s\n", user);
+        }
     } else {
         cli_error("ACCESS", code, msg, stdout);
     }
@@ -375,7 +440,8 @@ static int handle_exec(CliContext *ctx, const char *filename) {
     NfsFrameHeader hdr;
     uint8_t *payload = NULL;
     if (ns_request(ctx->session, OP_EXECUTE, &req.base, &hdr, &payload) != 0) {
-        perror("exec");
+        int err = errno;
+        report_ns_error("EXEC", "request", err);
         return -1;
     }
     Nfs__ExecResp *resp = nfs__exec_resp__unpack(NULL, hdr.payload_len, payload);
@@ -412,7 +478,8 @@ static Nfs__TicketResp *request_ticket(CliContext *ctx, uint16_t opcode, Protobu
     NfsFrameHeader hdr;
     uint8_t *payload = NULL;
     if (ns_request(ctx->session, opcode, msg, &hdr, &payload) != 0) {
-        perror("ticket request");
+        int err = errno;
+        report_ns_error("Ticket request", "request", err);
         return NULL;
     }
     Nfs__TicketResp *resp = nfs__ticket_resp__unpack(NULL, hdr.payload_len, payload);
