@@ -12,6 +12,7 @@
 #include "ss_catalog.h"
 #include "ss_context.h"
 #include "ss_errors.h"
+#include "ss_file_manager.h"
 #include "ss_log.h"
 #include "ss_net.h"
 #include "ss_opcodes.h"
@@ -53,6 +54,8 @@ static int handle_ss_fetch_file(SsRuntime *rt, int fd, const SsFrameHeader *hdr,
 static int handle_ss_metadata_request(SsRuntime *rt, int fd, const SsFrameHeader *hdr, const uint8_t *payload);
 static int send_status_response(int fd, uint16_t opcode, const uint8_t corr_id[16], uint32_t code, const char *message);
 static void *maintenance_thread_main(void *arg);
+static size_t compute_storage_usage(SsRuntime *rt, uint64_t *used_bytes_out);
+static void refresh_used_bytes(SsRuntime *rt);
 
 static int heartbeat_interval_sec(void) {
     static int cached = 0;
@@ -89,6 +92,7 @@ int ss_runtime_run(const SsConfig *cfg, SsServerMeta *meta) {
         ss_log_msg("ERROR", "Failed to initialize context");
         return -1;
     }
+    refresh_used_bytes(&rt);
     rt.ctx.client_listen_fd = ss_net_listen(cfg->client_bind_addr, cfg->client_bind_port, CLIENT_BACKLOG);
     if (rt.ctx.client_listen_fd < 0) {
         ss_log_msg("ERROR", "Failed to listen on %s:%u", cfg->client_bind_addr, cfg->client_bind_port);
@@ -312,31 +316,32 @@ static int send_register(SsRuntime *rt, int fd) {
 
 static int send_heartbeat(SsRuntime *rt, int fd) {
     SsContext *ctx = &rt->ctx;
-    SsServerMeta meta;
+    SsServerMeta snapshot;
     pthread_mutex_lock(&ctx->meta_lock);
-    meta = ctx->meta;
+    snapshot = ctx->meta;
     pthread_mutex_unlock(&ctx->meta_lock);
-    if (ss_layout_refresh_free_bytes(&ctx->config, &meta) != 0) {
-        meta.free_bytes = 0;
+    if (ss_layout_refresh_free_bytes(&ctx->config, &snapshot) != 0) {
+        snapshot.free_bytes = 0;
     }
-    SsCatalogEntry *entries = NULL;
-    size_t file_count = 0;
-    if (ss_catalog_list(&ctx->catalog, &entries, &file_count) == 0) {
-        free(entries);
-    }
+    uint64_t used_bytes = 0;
+    size_t file_count = compute_storage_usage(rt, &used_bytes);
     uint64_t busy = ss_context_busy(ctx);
     pthread_mutex_lock(&ctx->meta_lock);
-    ctx->meta.free_bytes = meta.free_bytes;
-    ctx->meta.files_count = file_count;
+    ctx->meta.free_bytes = snapshot.free_bytes;
+    ctx->meta.used_bytes = used_bytes;
     ctx->meta.busy = busy;
-    meta = ctx->meta;
-    ss_layout_save_server_meta(&ctx->config, &ctx->meta);
+    snapshot = ctx->meta;
     pthread_mutex_unlock(&ctx->meta_lock);
+    ss_layout_save_server_meta(&ctx->config, &snapshot);
     Nfs__SsHeartbeat hb = NFS__SS_HEARTBEAT__INIT;
-    hb.server_id = meta.server_id;
-    hb.free_bytes = meta.free_bytes;
-    hb.files = meta.files_count;
-    hb.busy = meta.busy;
+    hb.server_id = snapshot.server_id;
+    if (snapshot.used_bytes > snapshot.free_bytes) {
+        hb.free_bytes = (uint64_t)(-(int64_t)snapshot.used_bytes);
+    } else {
+        hb.free_bytes = snapshot.free_bytes - snapshot.used_bytes;
+    }
+    hb.files = file_count;
+    hb.busy = snapshot.busy;
     uint8_t corr_id[16];
     ss_uuid_v4(corr_id);
     return ss_transport_send_proto(fd, OP_SS_HEARTBEAT, SS_FLAG_REQ, corr_id, &hb.base);
@@ -384,6 +389,9 @@ static int handle_ss_create(SsRuntime *rt, int fd, const SsFrameHeader *hdr, con
         code = SS_ERR_INTERNAL;
     }
     nfs__ss_create_req__free_unpacked(req, NULL);
+    if (code == SS_ERR_OK) {
+        refresh_used_bytes(rt);
+    }
     return send_status_response(fd, OP_SS_CREATE, hdr->corr_id, code, code == SS_ERR_OK ? "OK" : "ERROR");
 }
 
@@ -431,6 +439,9 @@ static int handle_ss_delete(SsRuntime *rt, int fd, const SsFrameHeader *hdr, con
         }
     }
     nfs__ss_delete_req__free_unpacked(req, NULL);
+    if (code == SS_ERR_OK) {
+        refresh_used_bytes(rt);
+    }
     return send_status_response(fd, OP_SS_DELETE, hdr->corr_id, code, code == SS_ERR_OK ? "OK" : "ERROR");
 }
 
@@ -651,4 +662,33 @@ static void *maintenance_thread_main(void *arg) {
         free(metas);
     }
     return NULL;
+}
+
+static size_t compute_storage_usage(SsRuntime *rt, uint64_t *used_bytes_out) {
+    SsFileMetadata *metas = NULL;
+    size_t count = 0;
+    uint64_t used = 0;
+    if (ss_file_list_metadata(&rt->ctx.file_manager, &metas, &count) == 0) {
+        for (size_t i = 0; i < count; ++i) {
+            used += metas[i].size_bytes;
+        }
+        free(metas);
+    } else if (metas) {
+        free(metas);
+    }
+    if (used_bytes_out) {
+        *used_bytes_out = used;
+    }
+    return count;
+}
+
+static void refresh_used_bytes(SsRuntime *rt) {
+    uint64_t used = 0;
+    (void)compute_storage_usage(rt, &used);
+    SsContext *ctx = &rt->ctx;
+    pthread_mutex_lock(&ctx->meta_lock);
+    ctx->meta.used_bytes = used;
+    SsServerMeta snapshot = ctx->meta;
+    pthread_mutex_unlock(&ctx->meta_lock);
+    ss_layout_save_server_meta(&ctx->config, &snapshot);
 }

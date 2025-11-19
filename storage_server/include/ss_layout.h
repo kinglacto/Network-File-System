@@ -8,7 +8,7 @@
 typedef struct {
     uint64_t server_id;
     uint64_t free_bytes;
-    uint64_t files_count;
+    uint64_t used_bytes;
     uint64_t busy;
 } SsServerMeta;
 

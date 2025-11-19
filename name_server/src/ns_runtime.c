@@ -1991,14 +1991,15 @@ static NsServerConnInfo *ns_runtime_pick_server(NsRuntime *runtime) {
     NsServerConnInfo *node = runtime->servers;
     NsServerConnInfo *best = NULL;
     uint64_t now = ns_now_seconds();
-    uint64_t max_free = 0;
+    uint64_t max_avail = 0;
     uint64_t max_busy = 0;
     for (NsServerConnInfo *cur = node; cur; cur = cur->next) {
         if (!ns_server_conn_available_locked(runtime, cur, now)) {
             continue;
         }
-        if (cur->free_bytes > max_free) {
-            max_free = cur->free_bytes;
+        uint64_t avail = (cur->free_bytes > 0) ? cur->free_bytes : 0;
+        if (avail > max_avail) {
+            max_avail = avail;
         }
         if (cur->busy > max_busy) {
             max_busy = cur->busy;
@@ -2009,18 +2010,27 @@ static NsServerConnInfo *ns_runtime_pick_server(NsRuntime *runtime) {
     double best_score = -1.0;
     while (node) {
         if (ns_server_conn_available_locked(runtime, node, now)) {
-            double free_ratio = max_free ? (double)node->free_bytes / (double)max_free : 0.0;
-            double busy_ratio = 0.0;
-            if (max_busy) {
-                uint64_t available = max_busy > node->busy ? (max_busy - node->busy) : 0;
-                busy_ratio = (double)available / (double)max_busy;
-            } else {
-                busy_ratio = 1.0;
+            uint64_t avail = (node->free_bytes > 0) ? node->free_bytes : 0;
+            double free_ratio = 0.0;
+            if (max_avail > 0) {
+                free_ratio = (double)avail / (double)max_avail;
             }
-            double score = free_ratio * free_weight + busy_ratio * busy_weight;
+            double busy_score = 1.0;
+            if (max_busy > 0) {
+                uint64_t headroom = (max_busy > node->busy) ? (max_busy - node->busy) : 0;
+                busy_score = (double)headroom / (double)max_busy;
+            }
+            double score = (max_avail > 0)
+                               ? (free_ratio * free_weight + busy_score * busy_weight)
+                               : busy_score;
             if (score > best_score) {
                 best_score = score;
                 best = node;
+            } else if (score == best_score && best) {
+                if (node->files < best->files ||
+                    (node->files == best->files && node->server_id < best->server_id)) {
+                    best = node;
+                }
             }
         }
         node = node->next;
