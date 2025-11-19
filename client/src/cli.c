@@ -1,5 +1,6 @@
 #include "cli.h"
 
+#include "errors.h"
 #include "ns_client.h"
 #include "protocol.h"
 #include "ss_client.h"
@@ -45,6 +46,15 @@ static uint32_t status_code(const Nfs__Status *status, const char **msg_out) {
         *msg_out = status && status->error_message ? status->error_message : "";
     }
     return status ? status->error_code : ERR_INTERNAL;
+}
+
+static void cli_error(const char *op, uint32_t code, const char *msg, FILE *stream) {
+    if (!stream) {
+        stream = stdout;
+    }
+    char buf[256];
+    format_error(buf, sizeof(buf), code, msg);
+    fprintf(stream, "%s failed: %s\n", op, buf);
 }
 
 static int ensure_logged_in(CliContext *ctx, const char *op) {
@@ -104,7 +114,9 @@ static void print_status_result(const char *op, const Nfs__Status *status) {
     if (code == ERR_OK) {
         printf("%s: OK\n", op);
     } else {
-        printf("%s: error %u (%s)\n", op, code, msg ? msg : "");
+        char buf[256];
+        format_error(buf, sizeof(buf), code, msg);
+        printf("%s: %s\n", op, buf);
     }
 }
 
@@ -128,7 +140,7 @@ static int handle_register(CliContext *ctx, const char *username) {
     if (code == ERR_OK) {
         printf("Registered user '%s' with id %" PRIu64 ".\n", username, resp->user_id);
     } else {
-        printf("REGISTER failed: %u (%s)\n", code, msg ? msg : "");
+        cli_error("REGISTER", code, msg, stdout);
     }
     nfs__register_resp__free_unpacked(resp, NULL);
     return code == ERR_OK ? 0 : -1;
@@ -155,10 +167,12 @@ static int handle_login(CliContext *ctx, const char *username) {
         ctx->session->user_id = resp->user_id;
         ctx->session->session_expires_unix = resp->expires_unix;
         snprintf(ctx->session->username, sizeof(ctx->session->username), "%s", username);
-        printf("Logged in as %s (id=%" PRIu64 "), session expires at %" PRIi64 ".\n",
-               username, resp->user_id, resp->expires_unix);
+        char expires_buf[32];
+        format_time_field(resp->expires_unix, expires_buf, sizeof(expires_buf));
+        printf("Logged in as %s (id=%" PRIu64 "), session expires at %s (unix=%" PRIi64 ").\n",
+               username, resp->user_id, expires_buf, resp->expires_unix);
     } else {
-        printf("LOGIN failed: %u (%s)\n", code, msg ? msg : "");
+        cli_error("LOGIN", code, msg, stdout);
     }
     nfs__login_resp__free_unpacked(resp, NULL);
     return code == ERR_OK ? 0 : -1;
@@ -183,7 +197,7 @@ static int handle_view(CliContext *ctx, bool view_all, bool long_format) {
     const char *msg = NULL;
     uint32_t code = status_code(resp->status, &msg);
     if (code != ERR_OK) {
-        printf("VIEW failed: %u (%s)\n", code, msg ? msg : "");
+        cli_error("VIEW", code, msg, stdout);
         nfs__view_resp__free_unpacked(resp, NULL);
         return -1;
     }
@@ -215,7 +229,7 @@ static int handle_list_users(CliContext *ctx) {
     const char *msg = NULL;
     uint32_t code = status_code(resp->status, &msg);
     if (code != ERR_OK) {
-        printf("LIST failed: %u (%s)\n", code, msg ? msg : "");
+        cli_error("LIST", code, msg, stdout);
     } else {
         print_user_list(resp);
     }
@@ -253,7 +267,7 @@ static int handle_info(CliContext *ctx, const char *filename) {
     const char *msg = NULL;
     uint32_t code = status_code(resp->status, &msg);
     if (code != ERR_OK) {
-        printf("INFO failed: %u (%s)\n", code, msg ? msg : "");
+        cli_error("INFO", code, msg, stdout);
         nfs__info_resp__free_unpacked(resp, NULL);
         return -1;
     }
@@ -285,7 +299,7 @@ static int handle_create(CliContext *ctx, const char *filename) {
     if (code == ERR_OK) {
         printf("Created file '%s' (id=%" PRIu64 ").\n", filename, resp->file_id);
     } else {
-        printf("CREATE failed: %u (%s)\n", code, msg ? msg : "");
+        cli_error("CREATE", code, msg, stdout);
     }
     nfs__create_resp__free_unpacked(resp, NULL);
     return code == ERR_OK ? 0 : -1;
@@ -348,7 +362,7 @@ static int handle_access(CliContext *ctx, bool add, bool write, const char *file
         printf("%s access %s for %s\n", add ? "Added" : "Removed",
                write && add ? "write" : "read", user);
     } else {
-        printf("ACCESS failed: %u (%s)\n", code, msg ? msg : "");
+        cli_error("ACCESS", code, msg, stdout);
     }
     nfs__mutate_access_resp__free_unpacked(resp, NULL);
     return code == ERR_OK ? 0 : -1;
@@ -373,7 +387,7 @@ static int handle_exec(CliContext *ctx, const char *filename) {
     const char *msg = NULL;
     uint32_t code = status_code(resp->status, &msg);
     if (code != ERR_OK) {
-        printf("EXEC failed: %u (%s)\n", code, msg ? msg : "");
+        cli_error("EXEC", code, msg, stdout);
         nfs__exec_resp__free_unpacked(resp, NULL);
         return -1;
     }
@@ -410,7 +424,7 @@ static Nfs__TicketResp *request_ticket(CliContext *ctx, uint16_t opcode, Protobu
     const char *msg_text = NULL;
     uint32_t code = status_code(resp->status, &msg_text);
     if (code != ERR_OK) {
-        printf("Ticket request failed: %u (%s)\n", code, msg_text ? msg_text : "");
+        cli_error("Ticket request", code, msg_text, stdout);
         nfs__ticket_resp__free_unpacked(resp, NULL);
         return NULL;
     }

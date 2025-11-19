@@ -10,6 +10,10 @@ This tree builds three binaries:
 
 Each process persists state in **its own working directory** (files, metadata, logs, sockets). Launch every Name Server, Storage Server, and Client from separate directories—never share one directory or port pair between processes.
 
+**NOTE**: All code was AI-generated. This has been included here to ommit the need for adding headers everywhere. The development process involved high level and low level design docs written by us. All system design choices were made by us.
+
+**NOTE** Persistent debugging is turned off by default. See below for instructions to turn it on.
+
 ```
 repo/
   name_server/
@@ -29,9 +33,67 @@ From the repo root:
 make          # builds everything (proto regeneration happens automatically)
 ```
 
+> The shipped binaries already embed the generated protobuf stubs (`proto/libnfsproto.a`) and link statically, so **running** `ns_main`, `ss_main`, or `client_main` does **not** require `protobuf-c` on the target machine. If you want to clean-build from sources on a new box, install the compiler plugin once:
+>
+> ```
+> sudo apt-get update
+> sudo apt-get install protobuf-c-compiler libprotobuf-c-dev
+> ```
+>
+> That pulls in `protoc-c` (used by `make proto`) and the headers/libraries needed for recompilation on Linux, which is the grading OS.
+
+## Name Server (`name_server/ns_main`)
+
+Launch the Name Server from a dedicated working directory (e.g., `ns_1/`). The process creates `data/`, `logs/`, `run/`, and `tmp/` under its root.
+
+```
+mkdir ns_1
+cd ns_1
+../name_server/ns_main --client-port 7000 --ss-port 7001
+```
+
+### CLI Flags
+
+| Flag             | Argument   | Description |
+|------------------|------------|-------------|
+| `--root-dir`     | `<path>`   | Override the root used for `data/`, `logs/`, `run/`, `tmp/`. Defaults to `name_server`. When this is set, all sub directories are automatically re-derived. |
+| `--data-dir`     | `<path>`   | Store snapshots/journals in this directory (default `<root>/data`). |
+| `--log-file`     | `<file>`   | Path to `ns.log` (default `<root>/logs/ns.log`). |
+| `--snapshot`     | `<file>`   | Snapshot file path (`ns_state.bin`). |
+| `--journal`      | `<file>`   | WAL path (`ns_journal.log`). |
+| `--client-port`  | `<port>`   | TCP port for Client⇄NS control (default `7000`). |
+| `--ss-port`      | `<port>`   | TCP port for Storage-Server control (default `7001`). |
+| `--help`         | *(none)*   | Print usage/exit. |
+
+> Flag priority: defaults → environment variables (below) → CLI flags.
+
+### Environment Variables
+
+You can tune runtime behavior without recompiling:
+
+| Variable                 | Purpose |
+|--------------------------|---------|
+| `NS_HEARTBEAT_INTERVAL`  | Override expected SS heartbeat period (seconds). Workers mark a server unhealthy if it is silent for `NS_HEARTBEAT_MISSES * NS_HEARTBEAT_INTERVAL`. |
+| `NS_HEARTBEAT_MISSES`    | Number of missed heartbeats tolerated before a server is treated as unavailable. |
+| `HEARTBEAT`              | Shortcut that sets both the interval and timeout (`timeout = 2 × HEARTBEAT`). Retained for compatibility; `NS_HEARTBEAT_*` is preferred. |
+| `VERBOSE_DEBUGGING`      | Set to `1` to dump every RX/TX frame header and payload (hex) to the NS log; `0` (default) keeps logging concise. |
+| `NS_LOG_PERSISTENT`      | When compiled without `-DNS_LOG_PERSISTENT=1`, log files truncate on start. Exporting `NS_LOG_PERSISTENT=1` forces append-only logging without recompiling. |
+
 ## Storage Server Environment Variables
 
 `ss_main` calls `apply_env_overrides` during initialization, so the following variables are read **before** CLI parsing. All are optional; any CLI flag overrides the environment value.
+
+```
+   mkdir ss_1
+   cd ss_1
+   ../storage_server/ss_main --client-port 7300 --control-port 7301
+```
+
+```
+   mkdir ss_2
+   cd ss_2
+   ../storage_server/ss_main --client-port 7400 --control-port 7401
+```
 
 | Variable          | Default               | Purpose |
 |-------------------|-----------------------|---------|
@@ -65,19 +127,46 @@ Long-form flags mirror the same settings and take precedence over env vars:
 
 > Evaluation order: defaults → environment variables → CLI flags.
 
+## Client (`client/client_main`)
+
+Launch each client from its own working directory (e.g., `client_1/`). The binary keeps its session log (`client.log` by default) alongside any scratch files created by your workflow:
+
+```
+mkdir c_1
+cd c_1
+../client/client_main -H 127.0.0.1 -P 7000
+```
+
+### CLI Flags
+
+| Flag / Option       | Argument | Description |
+|---------------------|----------|-------------|
+| `-H`, `--ns-host`   | `<host>` | Name Server host (default `127.0.0.1`). |
+| `-P`, `--ns-port`   | `<port>` | Name Server TCP port (default `7000`). |
+| `-L`, `--log-file`  | `<path>` | Log file path (default `client.log` in the working directory). |
+| `-h`, `--help`      | *(none)* | Print usage and exit. |
+
+> The flags override built-in defaults. Run `client_main --help` inside a client directory for an up-to-date synopsis.
+
+### Environment Variables
+
+| Variable             | Purpose |
+|----------------------|---------|
+| `CLI_LOG_PERSISTENT` | Set to a truthy value (e.g., `1`, `true`, `yes`, `on`) to preserve existing logs and append new entries. Unset, empty, or explicit “falsey” values (`0`, `false`, `no`, `off`) keep the default behavior: truncate the log **once at startup** for a clean run. Logs are never removed on shutdown or crash. |
+
 ## Run Order
 
 1. **Build:** `make` (repo root).
 2. **Name Server:** in its own directory (e.g., `ns_1/`):
    ```
-   sudo ../name_server/ns_main
+   ../name_server/ns_main --client-port 7000 --ss-port 7001
    ```
 3. **Storage Servers:** each runs in an isolated directory (`ss_1/`, `ss_2/`, …) with **unique** client/control port pairs:
    ```
-   sudo ../storage_server/ss_main --client-port 7300 --control-port 7301
-   sudo ../storage_server/ss_main --client-port 7400 --control-port 7401
+   ../storage_server/ss_main --client-port 7300 --control-port 7301
+   ../storage_server/ss_main --client-port 7400 --control-port 7401
    ```
-4. **Client:** in another directory (e.g., `client_1/`):
+4. **Client:** in another directory (e.g., `c_1/`):
    ```
    ../client/client_main
    ```

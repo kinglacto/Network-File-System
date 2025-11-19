@@ -21,13 +21,12 @@
 ### 3.1 Thread inventory
 1. **Main thread**: parses CLI flags, initializes state, spawns worker threads, blocks on signal handler (`sigwait`).
 2. **Acceptor thread**: owns both listening sockets (`client_listen_fd`, `ss_control_listen_fd`) and dispatches accepted sockets to worker pools.
-3. **Client worker pool** (`N_c` threads, default 4): handles Client-facing FDs via `epoll`, parsing requests, servicing metadata-only ops locally, and enqueuing cross-worker work items when an SS must be contacted.
+3. **Client worker pool** (`N_c` threads, default 6): handles Client-facing FDs. In the current implementation a worker binds to exactly one client connection for its lifetime; blocking RPCs (e.g., CREATE/DELETE metadata fetches) execute inside that worker thread, and the acceptor simply provisions more workers on demand once the threshold is exceeded.
 4. **SS worker pool** (`N_s` threads, default 2): handles persistent SS control connections, heartbeats, metadata notifications, and executes queued control commands (CREATE/DELETE/LIST/FETCH/METADATA).
 5. **Persistence thread**: consumes mutation events, writes to `ns_journal.log`, and refreshes `ns_state.bin` snapshots every X seconds or when `flush_now` flag is set.
 6. **Maintenance thread**: runs periodic jobs (ticket GC, stale connection cleanup, heartbeat validation).
 
-### 3.2 FD ownership & load balancing
-- Two arrays `client_workers[]` and `ss_workers[]`. Each worker keeps `epoll_fd`, `event_fd` (for wakeups), per-FD connection state, and per-worker `InboundQ`.
+- Two arrays `client_workers[]` and `ss_workers[]`. Each worker keeps `epoll_fd`, `event_fd` (for wakeups), per-FD connection state, and per-worker `InboundQ`. Client workers own exactly one FD at a time; once attached they never serve another client until that FD closes.
 - Acceptor uses the **threshold doubling** strategy from `LLD_pointers.md` per pool:
   - Track `assigned_fds[pool_idx]` and threshold `T_pool` (start at 2).
   - When all workers reach `T_pool`, double the threshold.
@@ -110,7 +109,7 @@ message AccessRecord { uint64 file_id = 1; uint64 user_id = 2; bool can_write = 
 | `OP_REGISTER` | Client worker validates username uniqueness (`users_lock` shared). On success allocate new `user_id`, update in-memory table, append `add_user` journal entry, reply with `user_id`. |
 | `OP_LOGIN` | Validate username exists; reject if `user_id` already has an active session (based on the peer IP/port recorded in `NsActiveUser`, returning `ALREADY_LOGGED_IN`). Otherwise bind connection to `user_id`, stamp `login_expiry`, record the session in `active_users`, reply with expiry. |
 | `OP_VIEW` | Determine scope via flags. Build file list from catalog: `VIEW_ALL` uses all filenames, otherwise filter by ACL table + ownership. Responses are assembled on demand from the catalog tables. |
-| `OP_INFO` | Lookup `FileEntry` by filename; gather `summary` + ACL lists (`readers`, `writers`) from `AccessEntry`; respond. |
+| `OP_INFO` | Lookup `FileEntry` by filename. First consult the Info-cache (LRU, §10) to serve recent responses without rehydrating ACLs. On miss, gather `summary` + ACL lists (`readers`, `writers`), respond, and populate the cache; invalidate entries whenever ACLs or metadata change. |
 | `OP_LIST_USERS` | Iterate `UserEntry` hash into response; consider pagination (not required now). |
 | `OP_ADD_ACCESS`/`OP_REM_ACCESS` | Validate requester owns file. Update `AccessEntry` table (insert or toggle `can_write`). Journal the change. |
 | `OP_CREATE` | Choose target SS via placement policy (see §8). Allocate `file_id`, insert `FileEntry` with blank summary, mark owner. Build `SsCreateReq` payload, enqueue work for SS worker owning that server’s FD. Upon success, persist `FileEntry`, respond with `file_id`. On failure, roll back metadata and surface error code. |
@@ -161,7 +160,7 @@ message AccessRecord { uint64 file_id = 1; uint64 user_id = 2; bool can_write = 
 
 ## 10. Search Strategy
 - Filename and username lookups rely on hash maps (O(1)).
-- `VIEW` and `INFO` responses are assembled directly from the catalog/ACL tables each time they are requested. No additional caching layer is maintained; the cost is bounded by hash lookups plus linear scans over the requester’s ACL set.
+- `VIEW` responses are assembled directly from the catalog/ACL tables each time they are requested. `INFO` requests are backed by a 128-entry LRU cache (TTL ≈30 s) that stores immutable snapshots of `FileSummary` + ACL enumerations. Hits bypass the ACL scan; cache entries are invalidated whenever metadata changes (SS notify/metadata fetch), ACL mutations, or deletions occur. This satisfies the “efficient search + caching” requirement while keeping correctness via aggressive invalidation.
 
 ## 11. Logging & Diagnostics
 - The logger mirrors to stdout and to `logs/ns.log`. `NS_LOG_PERSISTENT` (compile-time macro) controls whether the log file is truncated on startup; at runtime the `NS_LOG_PERSISTENT` env var (`0`/`1`) overrides it.

@@ -126,6 +126,12 @@ int ns_config_parse_args(NsConfig *cfg, int argc, char **argv) {
                 fprintf(stderr, "Invalid root dir: %s\n", optarg);
                 return -1;
             }
+            if (ns_join_path(cfg->run_dir, sizeof(cfg->run_dir), cfg->root_dir, "/run") != 0) {
+                return -1;
+            }
+            if (ns_join_path(cfg->tmp_dir, sizeof(cfg->tmp_dir), cfg->root_dir, "/tmp") != 0) {
+                return -1;
+            }
             if (!data_dir_override) {
                 if (ns_join_path(cfg->data_dir, sizeof(cfg->data_dir), cfg->root_dir, "/data") != 0) {
                     return -1;

@@ -73,7 +73,7 @@ int main(int argc, char **argv) {
     NS_LOG_INFO(&logger, "Shutdown requested, stopping runtime");
     ns_runtime_stop(runtime);
     NS_LOG_INFO(&logger, "Flushing state snapshot");
-    ns_persist_request_flush(&persist, true);
+    ns_persist_flush_and_wait(&persist, true);
     ns_persist_ctx_shutdown(&persist);
     ns_state_free(&state);
     ns_logger_close(&logger);

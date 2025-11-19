@@ -3,12 +3,32 @@
 #include "logging.h"
 #include "session.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+
+static bool env_truthy(const char *val) {
+    if (!val) {
+        return false;
+    }
+    while (*val && isspace((unsigned char)*val)) {
+        ++val;
+    }
+    if (*val == '\0') {
+        return false;
+    }
+    if (strcasecmp(val, "0") == 0 ||
+        strcasecmp(val, "false") == 0 ||
+        strcasecmp(val, "no") == 0 ||
+        strcasecmp(val, "off") == 0) {
+        return false;
+    }
+    return true;
+}
 
 int main(int argc, char **argv) {
     ClientConfig cfg;
@@ -24,6 +44,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    bool log_persistent = env_truthy(getenv("CLI_LOG_PERSISTENT"));
+    if (!log_persistent) {
+        log_clear(cfg.log_path);
+    }
+
     ClientLogger logger;
     bool logger_ready = false;
     if (log_init(&logger, cfg.log_path, false) != 0) {
@@ -31,7 +56,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     logger_ready = true;
-    LOG_INFO(&logger, "Starting client (ns=%s:%u)", cfg.ns_host, cfg.ns_port);
+    LOG_INFO(&logger, "Starting client (ns=%s:%u, log_persistent=%s)", cfg.ns_host,
+             cfg.ns_port, log_persistent ? "true" : "false");
 
     ClientSession session;
     session_init(&session, &logger, &cfg);
@@ -49,7 +75,6 @@ cleanup:
     session_close(&session);
     if (logger_ready) {
         log_close(&logger);
-        log_clear(cfg.log_path);
     }
     return exit_code;
 }

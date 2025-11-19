@@ -10,12 +10,52 @@ static int ns_apply_entry(NsState *state, const NsJournalEntry *entry);
 static int ns_persist_load_snapshot(NsPersistCtx *ctx);
 static int ns_persist_replay_journal(NsPersistCtx *ctx);
 static int ns_persist_write_snapshot(NsPersistCtx *ctx);
+static int ns_persist_reset_journal(NsPersistCtx *ctx);
+static void ns_persist_flush_journal(NsPersistCtx *ctx);
 
 static void ns_journal_entry_reset(NsJournalEntry *entry) {
     if (!entry) {
         return;
     }
     memset(entry, 0, sizeof(*entry));
+}
+
+static int ns_persist_reset_journal(NsPersistCtx *ctx) {
+    if (!ctx || !ctx->journal_fp) {
+        return -1;
+    }
+    pthread_mutex_lock(&ctx->journal_mu);
+    fflush(ctx->journal_fp);
+    fclose(ctx->journal_fp);
+    FILE *fp = fopen(ctx->config->journal_path, "w");
+    if (!fp) {
+        ctx->journal_fp = NULL;
+        pthread_mutex_unlock(&ctx->journal_mu);
+        NS_LOG_ERROR(ctx->logger, "Failed to truncate journal %s", ctx->config->journal_path);
+        return -1;
+    }
+    fclose(fp);
+    ctx->journal_fp = fopen(ctx->config->journal_path, "a+");
+    if (!ctx->journal_fp) {
+        pthread_mutex_unlock(&ctx->journal_mu);
+        NS_LOG_ERROR(ctx->logger, "Failed to reopen journal %s", ctx->config->journal_path);
+        return -1;
+    }
+    pthread_mutex_unlock(&ctx->journal_mu);
+    return 0;
+}
+
+static void ns_persist_flush_journal(NsPersistCtx *ctx) {
+    if (!ctx || !ctx->journal_fp) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->journal_mu);
+    fflush(ctx->journal_fp);
+    int fd = fileno(ctx->journal_fp);
+    if (fd >= 0) {
+        fsync(fd);
+    }
+    pthread_mutex_unlock(&ctx->journal_mu);
 }
 
 static void *ns_persist_thread_main(void *arg) {
@@ -31,11 +71,16 @@ static void *ns_persist_thread_main(void *arg) {
         bool snapshot = ctx->snapshot_requested;
         ctx->flush_requested = false;
         ctx->snapshot_requested = false;
+        ctx->flush_in_progress = true;
         pthread_mutex_unlock(&ctx->flush_mu);
         if (snapshot) {
             ns_persist_write_snapshot(ctx);
+        } else {
+            ns_persist_flush_journal(ctx);
         }
         pthread_mutex_lock(&ctx->flush_mu);
+        ctx->flush_in_progress = false;
+        pthread_cond_broadcast(&ctx->flush_done_cv);
     }
     pthread_mutex_unlock(&ctx->flush_mu);
     return NULL;
@@ -49,6 +94,7 @@ int ns_persist_ctx_init(NsPersistCtx *ctx, NsState *state, const NsConfig *cfg, 
     ctx->state = state;
     ctx->config = cfg;
     ctx->logger = logger;
+    ctx->state_lock = NULL;
     if (pthread_mutex_init(&ctx->journal_mu, NULL) != 0) {
         return -1;
     }
@@ -57,6 +103,12 @@ int ns_persist_ctx_init(NsPersistCtx *ctx, NsState *state, const NsConfig *cfg, 
         return -1;
     }
     if (pthread_cond_init(&ctx->flush_cv, NULL) != 0) {
+        pthread_mutex_destroy(&ctx->journal_mu);
+        pthread_mutex_destroy(&ctx->flush_mu);
+        return -1;
+    }
+    if (pthread_cond_init(&ctx->flush_done_cv, NULL) != 0) {
+        pthread_cond_destroy(&ctx->flush_cv);
         pthread_mutex_destroy(&ctx->journal_mu);
         pthread_mutex_destroy(&ctx->flush_mu);
         return -1;
@@ -76,6 +128,7 @@ int ns_persist_ctx_init(NsPersistCtx *ctx, NsState *state, const NsConfig *cfg, 
     if (ns_persist_replay_journal(ctx) != 0) {
         NS_LOG_WARN(logger, "Some journal entries could not be replayed");
     }
+    ctx->flush_in_progress = false;
     if (pthread_create(&ctx->thread, NULL, ns_persist_thread_main, ctx) != 0) {
         NS_LOG_ERROR(logger, "Failed to start persistence thread");
         ns_persist_ctx_shutdown(ctx);
@@ -92,6 +145,7 @@ void ns_persist_ctx_shutdown(NsPersistCtx *ctx) {
     pthread_mutex_lock(&ctx->flush_mu);
     ctx->shutting_down = true;
     pthread_cond_broadcast(&ctx->flush_cv);
+    pthread_cond_broadcast(&ctx->flush_done_cv);
     pthread_mutex_unlock(&ctx->flush_mu);
     if (ctx->thread_started) {
         pthread_join(ctx->thread, NULL);
@@ -102,6 +156,7 @@ void ns_persist_ctx_shutdown(NsPersistCtx *ctx) {
         fclose(ctx->journal_fp);
         ctx->journal_fp = NULL;
     }
+    pthread_cond_destroy(&ctx->flush_done_cv);
     pthread_cond_destroy(&ctx->flush_cv);
     pthread_mutex_destroy(&ctx->flush_mu);
     pthread_mutex_destroy(&ctx->journal_mu);
@@ -112,11 +167,35 @@ int ns_persist_request_flush(NsPersistCtx *ctx, bool snapshot) {
         return -1;
     }
     pthread_mutex_lock(&ctx->flush_mu);
+    if (ctx->shutting_down) {
+        pthread_mutex_unlock(&ctx->flush_mu);
+        return -1;
+    }
     ctx->flush_requested = true;
     ctx->snapshot_requested |= snapshot;
     pthread_cond_signal(&ctx->flush_cv);
     pthread_mutex_unlock(&ctx->flush_mu);
     return 0;
+}
+
+int ns_persist_flush_and_wait(NsPersistCtx *ctx, bool snapshot) {
+    if (!ctx) {
+        return -1;
+    }
+    pthread_mutex_lock(&ctx->flush_mu);
+    if (ctx->shutting_down) {
+        pthread_mutex_unlock(&ctx->flush_mu);
+        return -1;
+    }
+    ctx->flush_requested = true;
+    ctx->snapshot_requested |= snapshot;
+    pthread_cond_signal(&ctx->flush_cv);
+    while ((ctx->flush_requested || ctx->flush_in_progress) && !ctx->shutting_down) {
+        pthread_cond_wait(&ctx->flush_done_cv, &ctx->flush_mu);
+    }
+    bool ok = !ctx->flush_requested && !ctx->flush_in_progress;
+    pthread_mutex_unlock(&ctx->flush_mu);
+    return ok ? 0 : -1;
 }
 
 static void ns_escape_string(const char *src, char *dst, size_t len) {
@@ -195,6 +274,25 @@ int ns_persist_append_entry(NsPersistCtx *ctx, const NsJournalEntry *entry) {
         }
         break;
     }
+    case NS_JOURNAL_OP_UPDATE_FILE_SUMMARY:
+        if (fprintf(ctx->journal_fp,
+                    "{\"ts\":%" PRIu64 ",\"op\":\"update_file\",\"file_id\":%" PRIu64 ","
+                    "\"size\":%" PRIu64 ",\"words\":%" PRIu64 ",\"chars\":%" PRIu64 ","
+                    "\"created\":%" PRIi64 ",\"updated\":%" PRIi64 ",\"access\":%" PRIi64 ","
+                    "\"version\":%" PRIu64 ",\"server_id\":%" PRIu64 "}\n",
+                    ts,
+                    entry->data.update_file.file_id,
+                    entry->data.update_file.size_bytes,
+                    entry->data.update_file.word_count,
+                    entry->data.update_file.char_count,
+                    entry->data.update_file.created_unix,
+                    entry->data.update_file.updated_unix,
+                    entry->data.update_file.last_access_unix,
+                    entry->data.update_file.version,
+                    entry->data.update_file.server_id) < 0) {
+            err = -1;
+        }
+        break;
     case NS_JOURNAL_OP_DELETE_FILE:
         if (fprintf(ctx->journal_fp,
                     "{\"ts\":%" PRIu64 ",\"op\":\"delete_file\",\"file_id\":%" PRIu64 "}\n",
@@ -211,6 +309,13 @@ int ns_persist_append_entry(NsPersistCtx *ctx, const NsJournalEntry *entry) {
     }
     pthread_mutex_unlock(&ctx->journal_mu);
     return err;
+}
+
+void ns_persist_attach_state_lock(NsPersistCtx *ctx, pthread_rwlock_t *lock) {
+    if (!ctx) {
+        return;
+    }
+    ctx->state_lock = lock;
 }
 
 static int ns_read_file(const char *path, uint8_t **buf, size_t *len) {
@@ -280,6 +385,21 @@ static int ns_apply_entry(NsState *state, const NsJournalEntry *entry) {
         return 0;
     case NS_JOURNAL_OP_REGISTER_SERVER:
         return 0;
+    case NS_JOURNAL_OP_UPDATE_FILE_SUMMARY: {
+        NsFile *file = ns_state_get_file_by_id(state, entry->data.update_file.file_id);
+        if (!file) {
+            return 0;
+        }
+        file->summary.size_bytes = entry->data.update_file.size_bytes;
+        file->summary.word_count = entry->data.update_file.word_count;
+        file->summary.char_count = entry->data.update_file.char_count;
+        file->summary.created_unix = entry->data.update_file.created_unix;
+        file->summary.updated_unix = entry->data.update_file.updated_unix;
+        file->summary.last_access_unix = entry->data.update_file.last_access_unix;
+        file->summary.version = entry->data.update_file.version;
+        ns_state_set_file_primary_server(file, entry->data.update_file.server_id);
+        return 0;
+    }
     case NS_JOURNAL_OP_DELETE_FILE:
         ns_state_remove_file(state, entry->data.delete_file.file_id);
         ns_state_clear_acls(state, entry->data.delete_file.file_id);
@@ -340,7 +460,14 @@ static int ns_write_file_atomic(const char *path, const uint8_t *buf, size_t len
 
 static int ns_persist_write_snapshot(NsPersistCtx *ctx) {
     NsStateProtoWrapper wrapper;
-    if (ns_state_proto_build(ctx->state, &wrapper, ctx->logger) != 0) {
+    if (ctx->state_lock) {
+        pthread_rwlock_rdlock(ctx->state_lock);
+    }
+    int build_rc = ns_state_proto_build(ctx->state, &wrapper, ctx->logger);
+    if (ctx->state_lock) {
+        pthread_rwlock_unlock(ctx->state_lock);
+    }
+    if (build_rc != 0) {
         return -1;
     }
     size_t packed = ns__ns_persistent_state__get_packed_size(&wrapper.proto);
@@ -353,6 +480,11 @@ static int ns_persist_write_snapshot(NsPersistCtx *ctx) {
     int rc = ns_write_file_atomic(ctx->config->snapshot_path, buf, packed);
     free(buf);
     ns_state_proto_free(&wrapper);
+    if (rc == 0) {
+        if (ns_persist_reset_journal(ctx) != 0) {
+            NS_LOG_WARN(ctx->logger, "Failed to rotate journal after snapshot");
+        }
+    }
     return rc;
 }
 
@@ -376,6 +508,26 @@ static bool ns_parse_u64(const char *line, const char *key, uint64_t *out) {
     return true;
 }
 
+static bool ns_parse_i64(const char *line, const char *key, int64_t *out) {
+    char pattern[64];
+    snprintf(pattern, sizeof(pattern), "\"%s\":", key);
+    const char *pos = strstr(line, pattern);
+    if (!pos) {
+        return false;
+    }
+    pos += strlen(pattern);
+    while (*pos == ' ') {
+        ++pos;
+    }
+    char *end = NULL;
+    long long value = strtoll(pos, &end, 10);
+    if (pos == end) {
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
 static bool ns_parse_string(const char *line, const char *key, char *out, size_t out_len) {
     char pattern[64];
     snprintf(pattern, sizeof(pattern), "\"%s\":\"", key);
@@ -384,17 +536,58 @@ static bool ns_parse_string(const char *line, const char *key, char *out, size_t
         return false;
     }
     pos += strlen(pattern);
-    const char *end = strchr(pos, '"');
-    if (!end) {
-        return false;
+    size_t written = 0;
+    while (*pos) {
+        char ch = *pos++;
+        if (ch == '\\') {
+            if (!*pos) {
+                return false;
+            }
+            ch = *pos++;
+            switch (ch) {
+            case '"':
+            case '\\':
+            case '/':
+                break;
+            case 'b':
+                ch = '\b';
+                break;
+            case 'f':
+                ch = '\f';
+                break;
+            case 'n':
+                ch = '\n';
+                break;
+            case 'r':
+                ch = '\r';
+                break;
+            case 't':
+                ch = '\t';
+                break;
+            default:
+                break;
+            }
+        } else if (ch == '"') {
+            if (out_len == 0) {
+                return false;
+            }
+            if (written >= out_len) {
+                out[out_len - 1] = '\0';
+            } else {
+                out[written] = '\0';
+            }
+            return true;
+        }
+        if (!out || out_len == 0) {
+            continue;
+        }
+        if (written + 1 >= out_len) {
+            out[out_len - 1] = '\0';
+            return false;
+        }
+        out[written++] = ch;
     }
-    size_t len = (size_t)(end - pos);
-    if (len >= out_len) {
-        len = out_len - 1;
-    }
-    memcpy(out, pos, len);
-    out[len] = '\0';
-    return true;
+    return false;
 }
 
 static int ns_parse_journal_line(const char *line, NsJournalEntry *entry) {
@@ -458,6 +651,19 @@ static int ns_parse_journal_line(const char *line, NsJournalEntry *entry) {
         }
         ns_parse_u64(line, "control_port", &tmp);
         entry->data.register_server.control_port = (uint32_t)tmp;
+    } else if (strcmp(op, "update_file") == 0) {
+        entry->op = NS_JOURNAL_OP_UPDATE_FILE_SUMMARY;
+        if (!ns_parse_u64(line, "file_id", &entry->data.update_file.file_id) ||
+            !ns_parse_u64(line, "size", &entry->data.update_file.size_bytes) ||
+            !ns_parse_u64(line, "words", &entry->data.update_file.word_count) ||
+            !ns_parse_u64(line, "chars", &entry->data.update_file.char_count) ||
+            !ns_parse_i64(line, "created", &entry->data.update_file.created_unix) ||
+            !ns_parse_i64(line, "updated", &entry->data.update_file.updated_unix) ||
+            !ns_parse_i64(line, "access", &entry->data.update_file.last_access_unix) ||
+            !ns_parse_u64(line, "version", &entry->data.update_file.version) ||
+            !ns_parse_u64(line, "server_id", &entry->data.update_file.server_id)) {
+            return -1;
+        }
     } else if (strcmp(op, "delete_file") == 0) {
         entry->op = NS_JOURNAL_OP_DELETE_FILE;
         if (!ns_parse_u64(line, "file_id", &entry->data.delete_file.file_id)) {

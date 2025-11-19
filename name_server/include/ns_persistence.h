@@ -47,7 +47,14 @@ typedef struct {
         } register_server;
         struct {
             uint64_t file_id;
-            Nfs__FileSummary summary;
+            uint64_t size_bytes;
+            uint64_t word_count;
+            uint64_t char_count;
+            int64_t created_unix;
+            int64_t updated_unix;
+            int64_t last_access_unix;
+            uint64_t version;
+            uint64_t server_id;
         } update_file;
         struct {
             uint64_t file_id;
@@ -63,16 +70,21 @@ typedef struct NsPersistCtx {
     pthread_mutex_t journal_mu;
     pthread_mutex_t flush_mu;
     pthread_cond_t flush_cv;
+    pthread_cond_t flush_done_cv;
     pthread_t thread;
     bool thread_started;
     bool flush_requested;
     bool snapshot_requested;
     bool shutting_down;
+    bool flush_in_progress;
+    pthread_rwlock_t *state_lock;
 } NsPersistCtx;
 
 int ns_persist_ctx_init(NsPersistCtx *ctx, NsState *state, const NsConfig *cfg, NsLogger *logger);
 void ns_persist_ctx_shutdown(NsPersistCtx *ctx);
 int ns_persist_request_flush(NsPersistCtx *ctx, bool snapshot);
+int ns_persist_flush_and_wait(NsPersistCtx *ctx, bool snapshot);
 int ns_persist_append_entry(NsPersistCtx *ctx, const NsJournalEntry *entry);
+void ns_persist_attach_state_lock(NsPersistCtx *ctx, pthread_rwlock_t *lock);
 
 #endif /* NS_PERSISTENCE_H */

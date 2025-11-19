@@ -15,7 +15,7 @@
 
 /* SS_LOG_PERSISTENT: 1 = append logs across restarts; 0 = truncate on startup. */
 #ifndef SS_LOG_PERSISTENT
-#define SS_LOG_PERSISTENT 1
+#define SS_LOG_PERSISTENT 0
 #endif
 
 static FILE *g_log_file = NULL;

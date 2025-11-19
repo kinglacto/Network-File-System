@@ -27,19 +27,19 @@ typedef struct {
 } NsAccess;
 
 typedef struct {
-    NsUser *items;
+    NsUser **items;
     size_t len;
     size_t cap;
 } NsUserList;
 
 typedef struct {
-    NsFile *items;
+    NsFile **items;
     size_t len;
     size_t cap;
 } NsFileList;
 
 typedef struct {
-    NsAccess *items;
+    NsAccess **items;
     size_t len;
     size_t cap;
 } NsAccessList;
@@ -72,6 +72,8 @@ void ns_state_clear_acls(NsState *state, uint64_t file_id);
 bool ns_state_user_can_read(const NsState *state, uint64_t file_id, uint64_t user_id);
 bool ns_state_user_can_write(const NsState *state, uint64_t file_id, uint64_t user_id);
 void ns_state_remove_file(NsState *state, uint64_t file_id);
+void ns_state_set_file_primary_server(NsFile *file, uint64_t server_id);
+void ns_state_clear_file_primary_server(NsFile *file);
 
 typedef struct NsStateProtoWrapper {
     Ns__NsPersistentState proto;

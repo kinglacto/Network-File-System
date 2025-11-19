@@ -1,21 +1,32 @@
 #include "ns_state.h"
 
 #include <assert.h>
+#include <inttypes.h>
 
-static void *ns_list_emplace(void **data, size_t *len, size_t *cap, size_t elem_size) {
-    if (*len == *cap) {
-        size_t new_cap = (*cap == 0) ? 8 : (*cap * 2);
-        void *new_data = realloc(*data, new_cap * elem_size);
-        if (!new_data) {
-            return NULL;
-        }
-        *data = new_data;
-        *cap = new_cap;
+static bool ns_ptr_array_reserve(void ***data, size_t *cap, size_t needed) {
+    if (*cap >= needed) {
+        return true;
     }
-    void *slot = (char *)(*data) + (*len * elem_size);
-    memset(slot, 0, elem_size);
+    size_t new_cap = (*cap == 0) ? 8 : (*cap * 2);
+    while (new_cap < needed) {
+        new_cap *= 2;
+    }
+    void **new_items = realloc(*data, new_cap * sizeof(void *));
+    if (!new_items) {
+        return false;
+    }
+    *data = new_items;
+    *cap = new_cap;
+    return true;
+}
+
+static bool ns_ptr_array_append(void ***data, size_t *len, size_t *cap, void *value) {
+    if (!ns_ptr_array_reserve(data, cap, *len + 1)) {
+        return false;
+    }
+    (*data)[*len] = value;
     (*len)++;
-    return slot;
+    return true;
 }
 
 static char *ns_strdup_checked(const char *src) {
@@ -38,18 +49,26 @@ static void ns_init_file_summary(Nfs__FileSummary *summary) {
     summary->n_placements = 0;
 }
 
+static void ns_summary_clear_placements(Nfs__FileSummary *summary) {
+    if (!summary || !summary->placements) {
+        if (summary) {
+            summary->n_placements = 0;
+        }
+        return;
+    }
+    for (size_t i = 0; i < summary->n_placements; ++i) {
+        free(summary->placements[i]);
+    }
+    free(summary->placements);
+    summary->placements = NULL;
+    summary->n_placements = 0;
+}
+
 static void ns_free_file_summary(Nfs__FileSummary *summary) {
     if (!summary) {
         return;
     }
-    if (summary->placements) {
-        for (size_t i = 0; i < summary->n_placements; ++i) {
-            free(summary->placements[i]);
-        }
-        free(summary->placements);
-        summary->placements = NULL;
-        summary->n_placements = 0;
-    }
+    ns_summary_clear_placements(summary);
 }
 
 void ns_state_init(NsState *state) {
@@ -68,7 +87,11 @@ void ns_state_init(NsState *state) {
 
 static void ns_free_users(NsUserList *list) {
     for (size_t i = 0; i < list->len; ++i) {
-        free(list->items[i].username);
+        if (!list->items[i]) {
+            continue;
+        }
+        free(list->items[i]->username);
+        free(list->items[i]);
     }
     free(list->items);
     list->items = NULL;
@@ -77,10 +100,14 @@ static void ns_free_users(NsUserList *list) {
 
 static void ns_free_files(NsFileList *list) {
     for (size_t i = 0; i < list->len; ++i) {
-        NsFile *file = &list->items[i];
+        NsFile *file = list->items[i];
+        if (!file) {
+            continue;
+        }
         free(file->filename);
         free(file->owner_username);
         ns_free_file_summary(&file->summary);
+        free(file);
     }
     free(list->items);
     list->items = NULL;
@@ -88,6 +115,9 @@ static void ns_free_files(NsFileList *list) {
 }
 
 static void ns_free_acls(NsAccessList *list) {
+    for (size_t i = 0; i < list->len; ++i) {
+        free(list->items[i]);
+    }
     free(list->items);
     list->items = NULL;
     list->len = list->cap = 0;
@@ -113,25 +143,32 @@ NsUser *ns_state_add_user(NsState *state, uint64_t user_id, const char *username
     if (ns_ht_get_str(&state->users_by_name, username) || ns_ht_get_u64(&state->users_by_id, user_id)) {
         return NULL;
     }
-    NsUser *slot = ns_list_emplace((void **)&state->users.items, &state->users.len, &state->users.cap, sizeof(NsUser));
+    NsUser *slot = calloc(1, sizeof(NsUser));
     if (!slot) {
         return NULL;
     }
     slot->user_id = user_id;
     slot->username = ns_strdup_checked(username);
     if (!slot->username) {
-        state->users.len--;
+        free(slot);
+        return NULL;
+    }
+    if (!ns_ptr_array_append((void ***)&state->users.items, &state->users.len, &state->users.cap, slot)) {
+        free(slot->username);
+        free(slot);
         return NULL;
     }
     if (!ns_ht_put_str(&state->users_by_name, slot->username, slot)) {
-        free(slot->username);
         state->users.len--;
+        free(slot->username);
+        free(slot);
         return NULL;
     }
     if (!ns_ht_put_u64(&state->users_by_id, slot->user_id, slot)) {
         ns_ht_remove_str(&state->users_by_name, slot->username);
-        free(slot->username);
         state->users.len--;
+        free(slot->username);
+        free(slot);
         return NULL;
     }
     if (user_id >= state->next_user_id) {
@@ -162,7 +199,7 @@ NsFile *ns_state_add_file(NsState *state, uint64_t file_id, const char *filename
     if (ns_ht_get_str(&state->files_by_name, filename) || ns_ht_get_u64(&state->files_by_id, file_id)) {
         return NULL;
     }
-    NsFile *slot = ns_list_emplace((void **)&state->files.items, &state->files.len, &state->files.cap, sizeof(NsFile));
+    NsFile *slot = calloc(1, sizeof(NsFile));
     if (!slot) {
         return NULL;
     }
@@ -173,21 +210,29 @@ NsFile *ns_state_add_file(NsState *state, uint64_t file_id, const char *filename
     if (!slot->filename || (owner_username && !slot->owner_username)) {
         free(slot->filename);
         free(slot->owner_username);
-        state->files.len--;
+        free(slot);
         return NULL;
     }
     ns_populate_summary(slot);
-    if (!ns_ht_put_str(&state->files_by_name, slot->filename, slot)) {
+    if (!ns_ptr_array_append((void ***)&state->files.items, &state->files.len, &state->files.cap, slot)) {
         free(slot->filename);
         free(slot->owner_username);
+        free(slot);
+        return NULL;
+    }
+    if (!ns_ht_put_str(&state->files_by_name, slot->filename, slot)) {
         state->files.len--;
+        free(slot->filename);
+        free(slot->owner_username);
+        free(slot);
         return NULL;
     }
     if (!ns_ht_put_u64(&state->files_by_id, slot->file_id, slot)) {
         ns_ht_remove_str(&state->files_by_name, slot->filename);
+        state->files.len--;
         free(slot->filename);
         free(slot->owner_username);
-        state->files.len--;
+        free(slot);
         return NULL;
     }
     if (file_id >= state->next_file_id) {
@@ -201,19 +246,23 @@ NsAccess *ns_state_set_access(NsState *state, uint64_t file_id, uint64_t user_id
         return NULL;
     }
     for (size_t i = 0; i < state->acls.len; ++i) {
-        NsAccess *entry = &state->acls.items[i];
+        NsAccess *entry = state->acls.items[i];
         if (entry->file_id == file_id && entry->user_id == user_id) {
             entry->can_write = can_write;
             return entry;
         }
     }
-    NsAccess *slot = ns_list_emplace((void **)&state->acls.items, &state->acls.len, &state->acls.cap, sizeof(NsAccess));
+    NsAccess *slot = calloc(1, sizeof(NsAccess));
     if (!slot) {
         return NULL;
     }
     slot->file_id = file_id;
     slot->user_id = user_id;
     slot->can_write = can_write;
+    if (!ns_ptr_array_append((void ***)&state->acls.items, &state->acls.len, &state->acls.cap, slot)) {
+        free(slot);
+        return NULL;
+    }
     return slot;
 }
 
@@ -223,8 +272,9 @@ void ns_state_remove_access(NsState *state, uint64_t file_id, uint64_t user_id) 
     }
     size_t write_idx = 0;
     for (size_t i = 0; i < state->acls.len; ++i) {
-        NsAccess *entry = &state->acls.items[i];
+        NsAccess *entry = state->acls.items[i];
         if (entry->file_id == file_id && entry->user_id == user_id) {
+            free(entry);
             continue;
         }
         if (write_idx != i) {
@@ -257,8 +307,9 @@ void ns_state_clear_acls(NsState *state, uint64_t file_id) {
     }
     size_t write_idx = 0;
     for (size_t i = 0; i < state->acls.len; ++i) {
-        NsAccess *entry = &state->acls.items[i];
+        NsAccess *entry = state->acls.items[i];
         if (entry->file_id == file_id) {
+            free(entry);
             continue;
         }
         if (write_idx != i) {
@@ -278,7 +329,7 @@ bool ns_state_user_can_read(const NsState *state, uint64_t file_id, uint64_t use
         return true;
     }
     for (size_t i = 0; i < state->acls.len; ++i) {
-        const NsAccess *entry = &state->acls.items[i];
+        const NsAccess *entry = state->acls.items[i];
         if (entry->file_id == file_id && entry->user_id == user_id) {
             return true;
         }
@@ -295,7 +346,7 @@ bool ns_state_user_can_write(const NsState *state, uint64_t file_id, uint64_t us
         return true;
     }
     for (size_t i = 0; i < state->acls.len; ++i) {
-        const NsAccess *entry = &state->acls.items[i];
+        const NsAccess *entry = state->acls.items[i];
         if (entry->file_id == file_id && entry->user_id == user_id && entry->can_write) {
             return true;
         }
@@ -309,7 +360,8 @@ void ns_state_remove_file(NsState *state, uint64_t file_id) {
     }
     size_t idx = SIZE_MAX;
     for (size_t i = 0; i < state->files.len; ++i) {
-        if (state->files.items[i].file_id == file_id) {
+        NsFile *candidate = state->files.items[i];
+        if (candidate && candidate->file_id == file_id) {
             idx = i;
             break;
         }
@@ -317,21 +369,50 @@ void ns_state_remove_file(NsState *state, uint64_t file_id) {
     if (idx == SIZE_MAX) {
         return;
     }
-    NsFile *file = &state->files.items[idx];
+    NsFile *file = state->files.items[idx];
     ns_ht_remove_str(&state->files_by_name, file->filename);
     ns_ht_remove_u64(&state->files_by_id, file->file_id);
     free(file->filename);
     free(file->owner_username);
     ns_free_file_summary(&file->summary);
+    free(file);
     if (idx != state->files.len - 1) {
         state->files.items[idx] = state->files.items[state->files.len - 1];
-        NsFile *moved = &state->files.items[idx];
-        ns_ht_remove_str(&state->files_by_name, moved->filename);
-        ns_ht_remove_u64(&state->files_by_id, moved->file_id);
-        ns_ht_put_str(&state->files_by_name, moved->filename, moved);
-        ns_ht_put_u64(&state->files_by_id, moved->file_id, moved);
     }
     state->files.len--;
+}
+
+void ns_state_clear_file_primary_server(NsFile *file) {
+    if (!file) {
+        return;
+    }
+    ns_summary_clear_placements(&file->summary);
+}
+
+void ns_state_set_file_primary_server(NsFile *file, uint64_t server_id) {
+    if (!file) {
+        return;
+    }
+    ns_summary_clear_placements(&file->summary);
+    if (server_id == 0) {
+        return;
+    }
+    char label[64];
+    int written = snprintf(label, sizeof(label), "ss:%" PRIu64, server_id);
+    if (written < 0 || (size_t)written >= sizeof(label)) {
+        return;
+    }
+    char *placement = ns_strdup_checked(label);
+    if (!placement) {
+        return;
+    }
+    file->summary.placements = calloc(1, sizeof(char *));
+    if (!file->summary.placements) {
+        free(placement);
+        return;
+    }
+    file->summary.placements[0] = placement;
+    file->summary.n_placements = 1;
 }
 
 static void ns_copy_summary(NsFile *file, const Nfs__FileSummary *src) {
@@ -443,8 +524,9 @@ static int ns_export_users(const NsState *state, NsStateProtoWrapper *wrapper) {
     for (size_t i = 0; i < state->users.len; ++i) {
         Ns__PersistentUser *user = &wrapper->user_storage[i];
         ns__persistent_user__init(user);
-        user->user_id = state->users.items[i].user_id;
-        user->username = state->users.items[i].username;
+        NsUser *src = state->users.items[i];
+        user->user_id = src->user_id;
+        user->username = src->username;
         wrapper->user_ptrs[i] = user;
     }
     wrapper->proto.n_users = state->users.len;
@@ -464,7 +546,7 @@ static int ns_export_files(const NsState *state, NsStateProtoWrapper *wrapper) {
     for (size_t i = 0; i < state->files.len; ++i) {
         Ns__PersistentFile *file = &wrapper->file_storage[i];
         ns__persistent_file__init(file);
-        const NsFile *src = &state->files.items[i];
+        const NsFile *src = state->files.items[i];
         file->file_id = src->file_id;
         file->filename = src->filename;
         file->owner_user_id = src->owner_user_id;
@@ -514,9 +596,10 @@ static int ns_export_acls(const NsState *state, NsStateProtoWrapper *wrapper) {
     for (size_t i = 0; i < state->acls.len; ++i) {
         Ns__PersistentAccess *acl = &wrapper->acl_storage[i];
         ns__persistent_access__init(acl);
-        acl->file_id = state->acls.items[i].file_id;
-        acl->user_id = state->acls.items[i].user_id;
-        acl->can_write = state->acls.items[i].can_write;
+        NsAccess *src = state->acls.items[i];
+        acl->file_id = src->file_id;
+        acl->user_id = src->user_id;
+        acl->can_write = src->can_write;
         wrapper->acl_ptrs[i] = acl;
     }
     wrapper->proto.n_acls = state->acls.len;

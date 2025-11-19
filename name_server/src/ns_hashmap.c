@@ -53,9 +53,6 @@ static NsHashEntry *ns_find_slot(NsHashTable *ht, uint64_t hash, const char *key
             if (!first_tomb) {
                 first_tomb = entry;
             }
-            if (!for_insert) {
-                return NULL;
-            }
         } else {
             bool match = false;
             if (ht->key_kind == NS_HASH_KEY_STRING) {

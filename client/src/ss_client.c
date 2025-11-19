@@ -1,5 +1,6 @@
 #include "ss_client.h"
 
+#include "errors.h"
 #include "protocol.h"
 #include "transport.h"
 #include "uuid.h"
@@ -25,6 +26,10 @@ static void buffer_init(Buffer *buf) { buf->data = NULL; buf->len = buf->cap = 0
 static void buffer_free(Buffer *buf) { free(buf->data); buf->data = NULL; buf->len = buf->cap = 0; }
 static int buffer_append(Buffer *buf, const uint8_t *chunk, size_t len);
 static uint32_t status_code(const Nfs__Status *status, const char **msg_out);
+static void print_ss_error(const char *op, uint32_t code, const char *msg);
+static int buffer_append_checked(Buffer *buf, const uint8_t *chunk, size_t len,
+                                 const char *op, const char *subject);
+static void report_stream_failure(const char *op, const char *subject, int err, ClientLogger *logger);
 
 static int connect_to_peer(const char *host, uint32_t port, ClientLogger *logger) {
     if (!host || port == 0 || port > 65535) {
@@ -87,6 +92,40 @@ static uint32_t status_code(const Nfs__Status *status, const char **msg_out) {
     return status ? status->error_code : ERR_INTERNAL;
 }
 
+static void print_ss_error(const char *op, uint32_t code, const char *msg) {
+    char buf[256];
+    format_error(buf, sizeof(buf), code, msg);
+    fprintf(stderr, "%s failed: %s\n", op, buf);
+}
+
+static int buffer_append_checked(Buffer *buf, const uint8_t *chunk, size_t len,
+                                 const char *op, const char *subject) {
+    if (buffer_append(buf, chunk, len) != 0) {
+        if (subject && subject[0]) {
+            fprintf(stderr, "%s %s failed: out of memory\n", op, subject);
+        } else {
+            fprintf(stderr, "%s failed: out of memory\n", op);
+        }
+        return -1;
+    }
+    return 0;
+}
+
+static void report_stream_failure(const char *op, const char *subject, int err, ClientLogger *logger) {
+    const char *err_str = strerror(err);
+    if (subject && subject[0]) {
+        fprintf(stderr, "%s %s interrupted: %s\n", op, subject, err_str);
+        if (logger) {
+            LOG_ERROR(logger, "%s %s interrupted: %s", op, subject, err_str);
+        }
+    } else {
+        fprintf(stderr, "%s interrupted: %s\n", op, err_str);
+        if (logger) {
+            LOG_ERROR(logger, "%s interrupted: %s", op, err_str);
+        }
+    }
+}
+
 int ss_do_read(const Nfs__Ticket *ticket, ClientLogger *logger, const char *filename) {
     if (!ticket || !logger) return -1;
     int fd = connect_to_peer(ticket->server_addr, ticket->server_port, logger);
@@ -111,6 +150,8 @@ int ss_do_read(const Nfs__Ticket *ticket, ClientLogger *logger, const char *file
         NfsFrameHeader hdr;
         uint8_t *payload = NULL;
         if (transport_recv(fd, &hdr, &payload, logger) != 0) {
+            int err = errno;
+            report_stream_failure("READ", filename, err, logger);
             rc = -1;
             break;
         }
@@ -129,7 +170,12 @@ int ss_do_read(const Nfs__Ticket *ticket, ClientLogger *logger, const char *file
                 rc = -1;
                 break;
             }
-            buffer_append(&buf, chunk->data.data, chunk->data.len);
+            if (buffer_append_checked(&buf, (const uint8_t *)chunk->data.data, chunk->data.len,
+                                      "READ", filename) != 0) {
+                rc = -1;
+                nfs__read_chunk__free_unpacked(chunk, NULL);
+                break;
+            }
             nfs__read_chunk__free_unpacked(chunk, NULL);
             continue;
         }
@@ -142,14 +188,19 @@ int ss_do_read(const Nfs__Ticket *ticket, ClientLogger *logger, const char *file
         const char *msg = NULL;
         uint32_t code = status_code(done->status, &msg);
         if (code != ERR_OK) {
-            fprintf(stderr, "READ failed: %u (%s)\n", code, msg ? msg : "");
+            print_ss_error("READ", code, msg);
             rc = -1;
             nfs__read_done__free_unpacked(done, NULL);
             break;
         }
-        buffer_append(&buf, (const uint8_t *)"", 1);  // null-terminate
+        size_t text_len = buf.len;
+        if (buffer_append_checked(&buf, (const uint8_t *)"", 1, "READ", filename) != 0) {
+            rc = -1;
+            nfs__read_done__free_unpacked(done, NULL);
+            break;
+        }
         printf("%s", (char *)buf.data);
-        if (buf.len > 0 && buf.data[buf.len - 1] != '\n') {
+        if (text_len == 0 || buf.data[text_len - 1] != '\n') {
             printf("\n");
         }
         LOG_INFO(logger, "READ %s version=%" PRIu64 " complete", filename, done->version);
@@ -183,6 +234,8 @@ int ss_do_stream(const Nfs__Ticket *ticket, ClientLogger *logger, const char *fi
         NfsFrameHeader hdr;
         uint8_t *payload = NULL;
         if (transport_recv(fd, &hdr, &payload, logger) != 0) {
+            int err = errno;
+            report_stream_failure("STREAM", filename, err, logger);
             rc = -1;
             break;
         }
@@ -211,7 +264,7 @@ int ss_do_stream(const Nfs__Ticket *ticket, ClientLogger *logger, const char *fi
         const char *msg = NULL;
         uint32_t code = status_code(done->status, &msg);
         if (code != ERR_OK) {
-            fprintf(stderr, "STREAM failed: %u (%s)\n", code, msg ? msg : "");
+            print_ss_error("STREAM", code, msg);
             rc = -1;
         } else {
             printf("\n");
@@ -266,7 +319,7 @@ int ss_do_write(const Nfs__Ticket *ticket, ClientLogger *logger, const char *fil
     uint32_t code = status_code(begin_resp->status, &msg);
     nfs__client_write_begin_resp__free_unpacked(begin_resp, NULL);
     if (code != ERR_OK) {
-        fprintf(stderr, "WRITE begin failed: %u (%s)\n", code, msg ? msg : "");
+        print_ss_error("WRITE begin", code, msg);
         close(fd);
         return -1;
     }
@@ -322,7 +375,7 @@ int ss_do_write(const Nfs__Ticket *ticket, ClientLogger *logger, const char *fil
         code = status_code(apply_resp->status, &msg);
         nfs__client_write_apply_resp__free_unpacked(apply_resp, NULL);
         if (code != ERR_OK) {
-            fprintf(stderr, "WRITE apply failed: %u (%s)\n", code, msg ? msg : "");
+            print_ss_error("WRITE apply", code, msg);
             close(fd);
             return -1;
         }
@@ -350,7 +403,7 @@ int ss_do_write(const Nfs__Ticket *ticket, ClientLogger *logger, const char *fil
     }
     code = status_code(commit_resp->status, &msg);
     if (code != ERR_OK) {
-        fprintf(stderr, "WRITE commit failed: %u (%s)\n", code, msg ? msg : "");
+        print_ss_error("WRITE commit", code, msg);
         nfs__client_write_commit_resp__free_unpacked(commit_resp, NULL);
         close(fd);
         return -1;
@@ -400,7 +453,7 @@ int ss_do_undo(const Nfs__Ticket *ticket, ClientLogger *logger, const char *file
     const char *msg = NULL;
     uint32_t code = status_code(resp->status, &msg);
     if (code != ERR_OK) {
-        fprintf(stderr, "UNDO failed: %u (%s)\n", code, msg ? msg : "");
+        print_ss_error("UNDO", code, msg);
         nfs__client_undo_resp__free_unpacked(resp, NULL);
         close(fd);
         return -1;
@@ -451,7 +504,7 @@ int ss_checkpoint_create(const Nfs__Ticket *ticket, ClientLogger *logger, const 
     const char *msg = NULL;
     uint32_t code = status_code(resp->status, &msg);
     if (code != ERR_OK) {
-        fprintf(stderr, "CHECKPOINT failed: %u (%s)\n", code, msg ? msg : "");
+        print_ss_error("CHECKPOINT", code, msg);
         nfs__client_checkpoint_create_resp__free_unpacked(resp, NULL);
         close(fd);
         return -1;
@@ -463,7 +516,6 @@ int ss_checkpoint_create(const Nfs__Ticket *ticket, ClientLogger *logger, const 
 }
 
 int ss_checkpoint_view(const Nfs__Ticket *ticket, ClientLogger *logger, const char *filename, const char *tag) {
-    (void)filename;
     if (!ticket || !logger) return -1;
     int fd = connect_to_peer(ticket->server_addr, ticket->server_port, logger);
     if (fd < 0) return -1;
@@ -488,6 +540,8 @@ int ss_checkpoint_view(const Nfs__Ticket *ticket, ClientLogger *logger, const ch
         NfsFrameHeader hdr;
         uint8_t *payload = NULL;
         if (transport_recv(fd, &hdr, &payload, logger) != 0) {
+            int err = errno;
+            report_stream_failure("VIEWCHECKPOINT", filename, err, logger);
             rc = -1;
             break;
         }
@@ -503,7 +557,12 @@ int ss_checkpoint_view(const Nfs__Ticket *ticket, ClientLogger *logger, const ch
                 rc = -1;
                 break;
             }
-            buffer_append(&buf, chunk->data.data, chunk->data.len);
+            if (buffer_append_checked(&buf, (const uint8_t *)chunk->data.data, chunk->data.len,
+                                      "VIEWCHECKPOINT", filename) != 0) {
+                nfs__client_checkpoint_view_chunk__free_unpacked(chunk, NULL);
+                rc = -1;
+                break;
+            }
             nfs__client_checkpoint_view_chunk__free_unpacked(chunk, NULL);
             continue;
         }
@@ -517,12 +576,16 @@ int ss_checkpoint_view(const Nfs__Ticket *ticket, ClientLogger *logger, const ch
         const char *msg = NULL;
         uint32_t code = status_code(done->status, &msg);
         if (code != ERR_OK) {
-            fprintf(stderr, "VIEWCHECKPOINT failed: %u (%s)\n", code, msg ? msg : "");
+            print_ss_error("VIEWCHECKPOINT", code, msg);
             nfs__client_checkpoint_view_done__free_unpacked(done, NULL);
             rc = -1;
             break;
         }
-        buffer_append(&buf, (const uint8_t *)"", 1);
+        if (buffer_append_checked(&buf, (const uint8_t *)"", 1, "VIEWCHECKPOINT", filename) != 0) {
+            nfs__client_checkpoint_view_done__free_unpacked(done, NULL);
+            rc = -1;
+            break;
+        }
         printf("%s\n", (char *)buf.data);
         nfs__client_checkpoint_view_done__free_unpacked(done, NULL);
         break;
@@ -573,7 +636,7 @@ int ss_checkpoint_revert(const Nfs__Ticket *ticket, ClientLogger *logger, const 
     const char *msg = NULL;
     uint32_t code = status_code(resp->status, &msg);
     if (code != ERR_OK) {
-        fprintf(stderr, "REVERT failed: %u (%s)\n", code, msg ? msg : "");
+        print_ss_error("REVERT", code, msg);
         nfs__client_checkpoint_revert_resp__free_unpacked(resp, NULL);
         close(fd);
         return -1;
@@ -624,7 +687,7 @@ int ss_checkpoint_list(const Nfs__Ticket *ticket, ClientLogger *logger, const ch
     const char *msg = NULL;
     uint32_t code = status_code(resp->status, &msg);
     if (code != ERR_OK) {
-        fprintf(stderr, "LISTCHECKPOINTS failed: %u (%s)\n", code, msg ? msg : "");
+        print_ss_error("LISTCHECKPOINTS", code, msg);
         nfs__client_checkpoint_list_resp__free_unpacked(resp, NULL);
         close(fd);
         return -1;
