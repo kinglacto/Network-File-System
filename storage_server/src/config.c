@@ -40,7 +40,7 @@ static void sanitize_token(char *buf) {
     }
     size_t len = strlen(buf);
     size_t start = 0;
-    while (start < len && isspace((unsigned char)buf[start])) {
+    while (start < len && (unsigned char)buf[start] <= 0x20) {
         start++;
     }
     if (start > 0) {
@@ -48,10 +48,29 @@ static void sanitize_token(char *buf) {
         len -= start;
     }
     size_t i = 0;
-    while (buf[i] && !isspace((unsigned char)buf[i])) {
+    while (buf[i] && (unsigned char)buf[i] > 0x20) {
         i++;
     }
     buf[i] = '\0';
+}
+
+static void sanitize_host(char *buf) {
+    if (!buf) {
+        return;
+    }
+    size_t w = 0;
+    for (size_t r = 0; buf[r]; ++r) {
+        unsigned char c = (unsigned char)buf[r];
+        if (c <= 0x20) {
+            break;
+        }
+        if (isalnum(c) || c == '.' || c == ':' || c == '-' || c == '[' || c == ']') {
+            buf[w++] = buf[r];
+        } else {
+            break;
+        }
+    }
+    buf[w] = '\0';
 }
 
 static int join_path(char *dst, size_t dst_len, const char *prefix, const char *suffix) {
@@ -94,6 +113,7 @@ static void apply_env_overrides(SsConfig *cfg) {
     if ((env = getenv("SS_NS_HOST")) != NULL) {
         copy_into(cfg->ns_host, sizeof(cfg->ns_host), env);
         sanitize_token(cfg->ns_host);
+        sanitize_host(cfg->ns_host);
     }
     if ((env = getenv("SS_NS_PORT")) != NULL) {
         (void)parse_port(env, &cfg->ns_port);
@@ -181,6 +201,7 @@ int ss_config_parse_args(SsConfig *cfg, int argc, char **argv) {
             case OPT_NS_HOST:
                 copy_into(cfg->ns_host, sizeof(cfg->ns_host), optarg);
                 sanitize_token(cfg->ns_host);
+                sanitize_host(cfg->ns_host);
                 break;
             case OPT_NS_PORT:
                 if (parse_port(optarg, &cfg->ns_port) != 0) {
