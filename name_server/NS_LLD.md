@@ -21,16 +21,16 @@
 ### 3.1 Thread inventory
 1. **Main thread**: parses CLI flags, initializes state, spawns worker threads, blocks on signal handler (`sigwait`).
 2. **Acceptor thread**: owns both listening sockets (`client_listen_fd`, `ss_control_listen_fd`) and dispatches accepted sockets to worker pools.
-3. **Client worker pool** (`N_c` threads, default 6): handles Client-facing FDs. In the current implementation a worker binds to exactly one client connection for its lifetime; blocking RPCs (e.g., CREATE/DELETE metadata fetches) execute inside that worker thread, and the acceptor simply provisions more workers on demand once the threshold is exceeded.
-4. **SS worker pool** (`N_s` threads, default 2): handles persistent SS control connections, heartbeats, metadata notifications, and executes queued control commands (CREATE/DELETE/LIST/FETCH/METADATA).
+3. **Client worker pool** (`N_c` threads, default 6): each worker drives an `epoll` loop and can multiplex many client FDs concurrently. Work items are limited to “add connection”, “send bytes”, and “shutdown”; RPC handling happens inline on the worker thread that owns the FD, so blocking NS→SS RPCs (CREATE/DELETE/METADATA/EXEC fetch) can head-of-line block other client sockets owned by that worker.
+4. **SS worker pool** (`N_s` threads, default 2): identical structure for SS control FDs; handles register/heartbeat/list-files/metadata/fetch responses and routs results back to the originating client worker.
 5. **Persistence thread**: consumes mutation events, writes to `ns_journal.log`, and refreshes `ns_state.bin` snapshots every X seconds or when `flush_now` flag is set.
 6. **Maintenance thread**: runs periodic jobs (ticket GC, stale connection cleanup, heartbeat validation).
 
-- Two arrays `client_workers[]` and `ss_workers[]`. Each worker keeps `epoll_fd`, `event_fd` (for wakeups), per-FD connection state, and per-worker `InboundQ`. Client workers own exactly one FD at a time; once attached they never serve another client until that FD closes.
+- Two arrays `client_workers[]` and `ss_workers[]`. Each worker keeps `epoll_fd`, `event_fd` (for wakeups), and an intrusive doubly linked list of owned connections; connections do not migrate between workers until close.
 - Acceptor uses the **threshold doubling** strategy from `LLD_pointers.md` per pool:
   - Track `assigned_fds[pool_idx]` and threshold `T_pool` (start at 2).
   - When all workers reach `T_pool`, double the threshold.
-- FD ownership never migrates between workers until close; cross-worker communication uses queues instead of handing off the FD.
+- FD ownership never migrates between workers until close; cross-worker communication is avoided by keeping the whole RPC lifecycle on the owning worker.
 
 ### 3.3 Work queues
 - `struct WorkItem` (shared header): `{ uint64_t id; enum WorkType type; uint32_t opcode; int src_worker; int dst_worker; int fd; nfs__status status; Nfs__Ticket ticket; Buffer payload; }`.
@@ -76,18 +76,20 @@ message FileRecord {
   uint64 owner_user_id = 3;
   // reserved field 4 (legacy primary server id)
   // reserved field 5 (unused legacy field)
-  nfs.FileSummary summary = 6; // reuse shared proto
+  nfs.FileSummary summary = 6; // reuse shared proto; **placements are runtime-only and not persisted**
 }
 message AccessRecord { uint64 file_id = 1; uint64 user_id = 2; bool can_write = 3; }
 ```
-- Snapshot contains the authoritative tables. `ns_state.bin` stores serialized `NsPersistentState`.
+- Snapshot contains the authoritative user/file/ACL tables. `ns_state.bin` stores serialized `NsPersistentState`.
 - WAL entries written to `ns_journal.log` encode single mutations as JSON lines `{"ts":..., "op":"add_user", ...}` to allow forward-compatible replay.
 
 ### 5.2 Recovery procedure
 1. On boot, load `ns_state.bin` if present. Else initialize with empty tables and `next_* = 1`.
 2. Replay `ns_journal.log` in order, applying each mutation (idempotent) onto in-memory tables.
-3. **Storage-Server data is not persisted.** `PersistentServer` entries in the snapshot are ignored; the authoritative
-   view of live storage servers is rebuilt dynamically from `OP_SS_REGISTER` handshakes and subsequent heartbeats.
+3. **Storage-Server data and placements are not persisted.** `PersistentServer` entries are ignored; the authoritative
+   view of live storage servers and file→server placements is rebuilt dynamically from `OP_SS_REGISTER` plus
+   `OP_SS_LIST_FILES`/CREATE/DELETE. After restart, any file that lacks a live placement returns `SS_UNAVAILABLE` until
+   a storage server re-registers with that mapping.
 4. Truncate/rotate `ns_journal.log` once a fresh snapshot is written successfully.
 
 ## 6. In-memory Data Structures
@@ -115,7 +117,7 @@ message AccessRecord { uint64 file_id = 1; uint64 user_id = 2; bool can_write = 
 | `OP_CREATE` | Choose target SS via placement policy (see §8). Allocate `file_id`, insert `FileEntry` with blank summary, mark owner. Build `SsCreateReq` payload, enqueue work for SS worker owning that server’s FD. Upon success, persist `FileEntry`, respond with `file_id`. On failure, roll back metadata and surface error code. |
 | `OP_DELETE` | Similar to CREATE: confirm owner, pick hosting SS, send `OP_SS_DELETE`, update placements & ACLs on success. |
 | `OP_READ/WRITE/STREAM/UNDO/CHECKPOINT tickets` | Validate ACLs (owner or explicit), check file health, select the primary server via placement data. Build `Ticket` with `expires_unix=now+60`, `version` from `FileEntry`, `operation` string. Cache ticket in `TicketRecord` for auditing. |
-| `OP_EXECUTE` | Lookup `file_id`, pick healthy SS, send `OP_SS_FETCH_FILE` via SS worker, stream into temp file under `/tmp/ns_exec_<corrid>`. Run `sh -c` on contents with resource limits (CPU time, memory). Capture stdout/stderr, reply to client, delete temp file. |
+| `OP_EXECUTE` | Lookup `file_id`, pick healthy SS, send `OP_SS_FETCH_FILE` via SS worker, stream into temp file under `/tmp/ns_exec_<corrid>`. Run `sh -c` on contents; execution is intentionally **unsandboxed and not time-limited** per TA guidance. Capture stdout/stderr, reply to client, delete temp file. |
 | Admin responses (`OP_DISCONNECT`, `F_STOP`) | Mark connection closing and drop after inflight requests finish. |
 
 ## 8. Storage-Server Selection
@@ -163,14 +165,10 @@ message AccessRecord { uint64 file_id = 1; uint64 user_id = 2; bool can_write = 
 - `VIEW` responses are assembled directly from the catalog/ACL tables each time they are requested. `INFO` requests are backed by a 128-entry LRU cache (TTL ≈30 s) that stores immutable snapshots of `FileSummary` + ACL enumerations. Hits bypass the ACL scan; cache entries are invalidated whenever metadata changes (SS notify/metadata fetch), ACL mutations, or deletions occur. This satisfies the “efficient search + caching” requirement while keeping correctness via aggressive invalidation.
 
 ## 11. Logging & Diagnostics
-- The logger mirrors to stdout and to `logs/ns.log`. `NS_LOG_PERSISTENT` (compile-time macro) controls whether the log file is truncated on startup; at runtime the `NS_LOG_PERSISTENT` env var (`0`/`1`) overrides it.
-- Setting `VERBOSE_DEBUGGING=1` before launching the NS enables payload dumps for every transmitted frame and prints enriched ticket logs (`operation`, `file_id`, `server_id`, `addr:port`, `version`). This is invaluable when validating Client⇄SS routing. With the flag unset the NS sticks to concise INFO/WARN lines.
-- `catalog_version` continues to track structural changes (create/delete) for journaling and ticket invalidation, but not for caching.
-
-## 11. Logging & Metrics
-- Every request/response logged as JSON line: `{ts, side:"NS", opcode, corr_id, user, file_id, server_id, status_code, latency_ms}`.
-- Structured logs flushed via async logger (lock-free ring buffer) to `logs/ns.log`.
-- Metrics counters exported via in-memory snapshot (optionally HTTP later). Track: active clients, active SS, issued tickets by op, average heartbeat latency, queue lengths, persistence lag.
+- The logger mirrors to stdout and to `logs/ns.log` with a mutex-protected FILE backend. `NS_LOG_PERSISTENT` (compile-time macro) controls whether the log file is truncated on startup; at runtime the `NS_LOG_PERSISTENT` env var (`0`/`1`) overrides it.
+- Setting `VERBOSE_DEBUGGING=1` before launching the NS enables per-frame header/payload dumps and enriched ticket lines (`operation`, `file_id`, `server_id`, `addr:port`, `version`). With the flag unset the NS sticks to concise INFO/WARN lines without payload/header prints.
+- Each RX/TX still records opcode name/hex, corr_id, peer/local addresses, user/file/server hints, and status code.
+- Metrics export is in-memory only for now (no HTTP); counters track active clients/SS, issued tickets by op, heartbeat health, queue lengths, and persistence lag.
 
 ## 12. Error Handling Strategy
 - Central `ns_error.h` enumerates codes mirroring spec (§6). Map internal failures to appropriate code before responding.
@@ -183,7 +181,7 @@ message AccessRecord { uint64 file_id = 1; uint64 user_id = 2; bool can_write = 
 2. Resolve file and ensure read access.
 3. Pick healthy SS hosting file, request content via SS worker using `OP_SS_FETCH_FILE`.
 4. SS worker streams chunks; data writer writes into temporary swap file under `name_server/tmp/<corrid>.txt`.
-5. After fetch completes, spawn child process executing `/bin/sh -c <file>` with limited env (timeout 5s, rlimit on CPU/mem). Capture stdout/stderr using pipes.
+5. After fetch completes, spawn child process executing `/bin/sh -c <file>` without additional sandboxing or enforced timeout (per TA guidance). Capture stdout/stderr using pipes.
 6. Send `ExecResp` with captured buffers, delete temp file, audit log the command.
 
 ## 14. Initialization & Shutdown

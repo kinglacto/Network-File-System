@@ -52,7 +52,7 @@ static int handle_ss_delete(SsRuntime *rt, int fd, const SsFrameHeader *hdr, con
 static int handle_ss_list_files(SsRuntime *rt, int fd, const SsFrameHeader *hdr);
 static int handle_ss_fetch_file(SsRuntime *rt, int fd, const SsFrameHeader *hdr, const uint8_t *payload);
 static int handle_ss_metadata_request(SsRuntime *rt, int fd, const SsFrameHeader *hdr, const uint8_t *payload);
-static int send_status_response(int fd, uint16_t opcode, const uint8_t corr_id[16], uint32_t code, const char *message);
+static int send_status_response(SsRuntime *rt, int fd, uint16_t opcode, const uint8_t corr_id[16], uint32_t code, const char *message);
 static void *maintenance_thread_main(void *arg);
 static size_t compute_storage_usage(SsRuntime *rt, uint64_t *used_bytes_out);
 static void refresh_used_bytes(SsRuntime *rt);
@@ -73,7 +73,7 @@ static int heartbeat_interval_sec(void) {
         }
         ss_log_msg("WARN", "Ignoring invalid HEARTBEAT value: %s", env);
     }
-    cached = 5;
+    cached = 15;
     return cached;
 }
 
@@ -307,7 +307,10 @@ static int send_register(SsRuntime *rt, int fd) {
     req.files = pointers;
     uint8_t corr_id[16];
     ss_uuid_v4(corr_id);
-    int rc = ss_transport_send_proto(fd, OP_SS_REGISTER, SS_FLAG_REQ, corr_id, &req.base);
+    int rc;
+    pthread_mutex_lock(&ctx->ns_send_lock);
+    rc = ss_transport_send_proto(fd, OP_SS_REGISTER, SS_FLAG_REQ, corr_id, &req.base);
+    pthread_mutex_unlock(&ctx->ns_send_lock);
     free(objects);
     free(pointers);
     free(metas);
@@ -335,16 +338,16 @@ static int send_heartbeat(SsRuntime *rt, int fd) {
     ss_layout_save_server_meta(&ctx->config, &snapshot);
     Nfs__SsHeartbeat hb = NFS__SS_HEARTBEAT__INIT;
     hb.server_id = snapshot.server_id;
-    if (snapshot.used_bytes > snapshot.free_bytes) {
-        hb.free_bytes = (uint64_t)(-(int64_t)snapshot.used_bytes);
-    } else {
-        hb.free_bytes = snapshot.free_bytes - snapshot.used_bytes;
-    }
+    hb.free_bytes = snapshot.free_bytes;
     hb.files = file_count;
     hb.busy = snapshot.busy;
     uint8_t corr_id[16];
     ss_uuid_v4(corr_id);
-    return ss_transport_send_proto(fd, OP_SS_HEARTBEAT, SS_FLAG_REQ, corr_id, &hb.base);
+    int rc;
+    pthread_mutex_lock(&ctx->ns_send_lock);
+    rc = ss_transport_send_proto(fd, OP_SS_HEARTBEAT, SS_FLAG_REQ, corr_id, &hb.base);
+    pthread_mutex_unlock(&ctx->ns_send_lock);
+    return rc;
 }
 
 static int64_t now_monotonic_ms(void) {
@@ -367,7 +370,7 @@ static int handle_control_frame(SsRuntime *rt, int fd, const SsFrameHeader *hdr,
             case OP_SS_FILE_METADATA_REQUEST:
                 return handle_ss_metadata_request(rt, fd, hdr, payload);
             default:
-                return send_status_response(fd, hdr->opcode, hdr->corr_id, SS_ERR_NOT_IMPLEMENTED, "Opcode not supported");
+                return send_status_response(rt, fd, hdr->opcode, hdr->corr_id, SS_ERR_NOT_IMPLEMENTED, "Opcode not supported");
         }
     }
     return 0;
@@ -376,7 +379,7 @@ static int handle_control_frame(SsRuntime *rt, int fd, const SsFrameHeader *hdr,
 static int handle_ss_create(SsRuntime *rt, int fd, const SsFrameHeader *hdr, const uint8_t *payload) {
     Nfs__SsCreateReq *req = nfs__ss_create_req__unpack(NULL, hdr->payload_len, payload);
     if (!req) {
-        return send_status_response(fd, OP_SS_CREATE, hdr->corr_id, SS_ERR_BAD_REQUEST, "Invalid payload");
+        return send_status_response(rt, fd, OP_SS_CREATE, hdr->corr_id, SS_ERR_BAD_REQUEST, "Invalid payload");
     }
     uint32_t code = SS_ERR_OK;
     if (!req->filename || !req->owner) {
@@ -392,13 +395,13 @@ static int handle_ss_create(SsRuntime *rt, int fd, const SsFrameHeader *hdr, con
     if (code == SS_ERR_OK) {
         refresh_used_bytes(rt);
     }
-    return send_status_response(fd, OP_SS_CREATE, hdr->corr_id, code, code == SS_ERR_OK ? "OK" : "ERROR");
+    return send_status_response(rt, fd, OP_SS_CREATE, hdr->corr_id, code, code == SS_ERR_OK ? "OK" : "ERROR");
 }
 
 static int handle_ss_delete(SsRuntime *rt, int fd, const SsFrameHeader *hdr, const uint8_t *payload) {
     Nfs__SsDeleteReq *req = nfs__ss_delete_req__unpack(NULL, hdr->payload_len, payload);
     if (!req) {
-        return send_status_response(fd, OP_SS_DELETE, hdr->corr_id, SS_ERR_BAD_REQUEST, "Invalid payload");
+        return send_status_response(rt, fd, OP_SS_DELETE, hdr->corr_id, SS_ERR_BAD_REQUEST, "Invalid payload");
     }
     uint32_t code = SS_ERR_OK;
     if (req->server_id != 0 && req->server_id != ss_context_get_server_id(&rt->ctx)) {
@@ -435,6 +438,11 @@ static int handle_ss_delete(SsRuntime *rt, int fd, const SsFrameHeader *hdr, con
                 }
             } else if (ss_catalog_remove(&rt->ctx.catalog, req->file_id) != 0) {
                 code = SS_ERR_INTERNAL;
+                if (state) {
+                    pthread_mutex_lock(&state->state_lock);
+                    state->deleting = 0;
+                    pthread_mutex_unlock(&state->state_lock);
+                }
             }
         }
     }
@@ -442,7 +450,7 @@ static int handle_ss_delete(SsRuntime *rt, int fd, const SsFrameHeader *hdr, con
     if (code == SS_ERR_OK) {
         refresh_used_bytes(rt);
     }
-    return send_status_response(fd, OP_SS_DELETE, hdr->corr_id, code, code == SS_ERR_OK ? "OK" : "ERROR");
+    return send_status_response(rt, fd, OP_SS_DELETE, hdr->corr_id, code, code == SS_ERR_OK ? "OK" : "ERROR");
 }
 
 static int handle_ss_list_files(SsRuntime *rt, int fd, const SsFrameHeader *hdr) {
@@ -490,7 +498,10 @@ static int handle_ss_list_files(SsRuntime *rt, int fd, const SsFrameHeader *hdr)
     }
     resp.n_files = count;
     resp.files = ptrs;
-    int rc = ss_transport_send_proto(fd, OP_SS_LIST_FILES, SS_FLAG_RESP | (code ? SS_FLAG_ERROR : 0), hdr->corr_id, &resp.base);
+    int rc;
+    pthread_mutex_lock(&rt->ctx.ns_send_lock);
+    rc = ss_transport_send_proto(fd, OP_SS_LIST_FILES, SS_FLAG_RESP | (code ? SS_FLAG_ERROR : 0), hdr->corr_id, &resp.base);
+    pthread_mutex_unlock(&rt->ctx.ns_send_lock);
     free(objects);
     free(ptrs);
     free(metas);
@@ -500,7 +511,7 @@ static int handle_ss_list_files(SsRuntime *rt, int fd, const SsFrameHeader *hdr)
 static int handle_ss_fetch_file(SsRuntime *rt, int fd, const SsFrameHeader *hdr, const uint8_t *payload) {
     Nfs__SsFetchFileReq *req = nfs__ss_fetch_file_req__unpack(NULL, hdr->payload_len, payload);
     if (!req) {
-        return send_status_response(fd, OP_SS_FETCH_FILE, hdr->corr_id, SS_ERR_BAD_REQUEST, "Invalid payload");
+        return send_status_response(rt, fd, OP_SS_FETCH_FILE, hdr->corr_id, SS_ERR_BAD_REQUEST, "Invalid payload");
     }
     uint32_t code = SS_ERR_OK;
     FileState *state = ss_file_manager_get(&rt->ctx.file_manager, req->file_id);
@@ -527,7 +538,10 @@ static int handle_ss_fetch_file(SsRuntime *rt, int fd, const SsFrameHeader *hdr,
             Nfs__SsFetchChunk chunk_msg = NFS__SS_FETCH_CHUNK__INIT;
             chunk_msg.data.data = (uint8_t *)(data + offset);
             chunk_msg.data.len = chunk;
-            int rc = ss_transport_send_proto(fd, OP_SS_FETCH_FILE, SS_FLAG_RESP | SS_FLAG_MORE, hdr->corr_id, &chunk_msg.base);
+            int rc;
+            pthread_mutex_lock(&rt->ctx.ns_send_lock);
+            rc = ss_transport_send_proto(fd, OP_SS_FETCH_FILE, SS_FLAG_RESP | SS_FLAG_MORE, hdr->corr_id, &chunk_msg.base);
+            pthread_mutex_unlock(&rt->ctx.ns_send_lock);
             if (rc != 0) {
                 free(data);
                 nfs__ss_fetch_file_req__free_unpacked(req, NULL);
@@ -547,7 +561,10 @@ static int handle_ss_fetch_file(SsRuntime *rt, int fd, const SsFrameHeader *hdr,
     if (state) {
         done.version = state->metadata.version;
     }
-    int rc = ss_transport_send_proto(fd, OP_SS_FETCH_FILE, SS_FLAG_RESP | (code ? SS_FLAG_ERROR : 0), hdr->corr_id, &done.base);
+    int rc;
+    pthread_mutex_lock(&rt->ctx.ns_send_lock);
+    rc = ss_transport_send_proto(fd, OP_SS_FETCH_FILE, SS_FLAG_RESP | (code ? SS_FLAG_ERROR : 0), hdr->corr_id, &done.base);
+    pthread_mutex_unlock(&rt->ctx.ns_send_lock);
     free(data);
     nfs__ss_fetch_file_req__free_unpacked(req, NULL);
     return rc;
@@ -556,7 +573,7 @@ static int handle_ss_fetch_file(SsRuntime *rt, int fd, const SsFrameHeader *hdr,
 static int handle_ss_metadata_request(SsRuntime *rt, int fd, const SsFrameHeader *hdr, const uint8_t *payload) {
     Nfs__SsFileMetadataRequest *req = nfs__ss_file_metadata_request__unpack(NULL, hdr->payload_len, payload);
     if (!req) {
-        return send_status_response(fd, OP_SS_FILE_METADATA_REQUEST, hdr->corr_id, SS_ERR_BAD_REQUEST, "Invalid payload");
+        return send_status_response(rt, fd, OP_SS_FILE_METADATA_REQUEST, hdr->corr_id, SS_ERR_BAD_REQUEST, "Invalid payload");
     }
     uint32_t code = SS_ERR_OK;
     FileState *state = ss_file_manager_get(&rt->ctx.file_manager, req->file_id);
@@ -584,12 +601,15 @@ static int handle_ss_metadata_request(SsRuntime *rt, int fd, const SsFrameHeader
         summary.version = state->metadata.version;
         resp.summary = &summary;
     }
-    int rc = ss_transport_send_proto(fd, OP_SS_FILE_METADATA_RESP, SS_FLAG_RESP | (code ? SS_FLAG_ERROR : 0), hdr->corr_id, &resp.base);
+    int rc;
+    pthread_mutex_lock(&rt->ctx.ns_send_lock);
+    rc = ss_transport_send_proto(fd, OP_SS_FILE_METADATA_RESP, SS_FLAG_RESP | (code ? SS_FLAG_ERROR : 0), hdr->corr_id, &resp.base);
+    pthread_mutex_unlock(&rt->ctx.ns_send_lock);
     nfs__ss_file_metadata_request__free_unpacked(req, NULL);
     return rc;
 }
 
-static int send_status_response(int fd, uint16_t opcode, const uint8_t corr_id[16], uint32_t code, const char *message) {
+static int send_status_response(SsRuntime *rt, int fd, uint16_t opcode, const uint8_t corr_id[16], uint32_t code, const char *message) {
     Nfs__Status status = NFS__STATUS__INIT;
     status.error_code = code;
     status.error_message = (char *)(message ? message : "");
@@ -600,24 +620,40 @@ static int send_status_response(int fd, uint16_t opcode, const uint8_t corr_id[1
             Nfs__SsCreateResp resp = NFS__SS_CREATE_RESP__INIT;
             resp.status = &status;
             msg = &resp.base;
-            return ss_transport_send_proto(fd, opcode, SS_FLAG_RESP | (code ? SS_FLAG_ERROR : 0), corr_id, msg);
+            int rc;
+            pthread_mutex_lock(&rt->ctx.ns_send_lock);
+            rc = ss_transport_send_proto(fd, opcode, SS_FLAG_RESP | (code ? SS_FLAG_ERROR : 0), corr_id, msg);
+            pthread_mutex_unlock(&rt->ctx.ns_send_lock);
+            return rc;
         }
         case OP_SS_DELETE: {
             Nfs__SsDeleteResp resp = NFS__SS_DELETE_RESP__INIT;
             resp.status = &status;
             msg = &resp.base;
-            return ss_transport_send_proto(fd, opcode, SS_FLAG_RESP | (code ? SS_FLAG_ERROR : 0), corr_id, msg);
+            int rc;
+            pthread_mutex_lock(&rt->ctx.ns_send_lock);
+            rc = ss_transport_send_proto(fd, opcode, SS_FLAG_RESP | (code ? SS_FLAG_ERROR : 0), corr_id, msg);
+            pthread_mutex_unlock(&rt->ctx.ns_send_lock);
+            return rc;
         }
         case OP_SS_FILE_METADATA_REQUEST: {
             Nfs__SsFileMetadataResp resp = NFS__SS_FILE_METADATA_RESP__INIT;
             resp.status = &status;
             msg = &resp.base;
-            return ss_transport_send_proto(fd, OP_SS_FILE_METADATA_RESP, SS_FLAG_RESP | (code ? SS_FLAG_ERROR : 0), corr_id, msg);
+            int rc;
+            pthread_mutex_lock(&rt->ctx.ns_send_lock);
+            rc = ss_transport_send_proto(fd, OP_SS_FILE_METADATA_RESP, SS_FLAG_RESP | (code ? SS_FLAG_ERROR : 0), corr_id, msg);
+            pthread_mutex_unlock(&rt->ctx.ns_send_lock);
+            return rc;
         }
         default:
             break;
     }
-    return ss_transport_send_proto(fd, opcode, SS_FLAG_RESP | (code ? SS_FLAG_ERROR : 0), corr_id, &empty.base);
+    int rc;
+    pthread_mutex_lock(&rt->ctx.ns_send_lock);
+    rc = ss_transport_send_proto(fd, opcode, SS_FLAG_RESP | (code ? SS_FLAG_ERROR : 0), corr_id, &empty.base);
+    pthread_mutex_unlock(&rt->ctx.ns_send_lock);
+    return rc;
 }
 
 static void *maintenance_thread_main(void *arg) {

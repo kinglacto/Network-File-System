@@ -274,7 +274,9 @@ int ns_persist_append_entry(NsPersistCtx *ctx, const NsJournalEntry *entry) {
         }
         break;
     }
-    case NS_JOURNAL_OP_UPDATE_FILE_SUMMARY:
+    case NS_JOURNAL_OP_UPDATE_FILE_SUMMARY: {
+        /* Placements are runtime-only; persist server_id as 0 to avoid stale mappings */
+        uint64_t persisted_server_id = 0;
         if (fprintf(ctx->journal_fp,
                     "{\"ts\":%" PRIu64 ",\"op\":\"update_file\",\"file_id\":%" PRIu64 ","
                     "\"size\":%" PRIu64 ",\"words\":%" PRIu64 ",\"chars\":%" PRIu64 ","
@@ -289,10 +291,11 @@ int ns_persist_append_entry(NsPersistCtx *ctx, const NsJournalEntry *entry) {
                     entry->data.update_file.updated_unix,
                     entry->data.update_file.last_access_unix,
                     entry->data.update_file.version,
-                    entry->data.update_file.server_id) < 0) {
+                    persisted_server_id) < 0) {
             err = -1;
         }
         break;
+    }
     case NS_JOURNAL_OP_DELETE_FILE:
         if (fprintf(ctx->journal_fp,
                     "{\"ts\":%" PRIu64 ",\"op\":\"delete_file\",\"file_id\":%" PRIu64 "}\n",
@@ -397,7 +400,8 @@ static int ns_apply_entry(NsState *state, const NsJournalEntry *entry) {
         file->summary.updated_unix = entry->data.update_file.updated_unix;
         file->summary.last_access_unix = entry->data.update_file.last_access_unix;
         file->summary.version = entry->data.update_file.version;
-        ns_state_set_file_primary_server(file, entry->data.update_file.server_id);
+        /* Placements are runtime-only; do not restore server mapping from journal */
+        ns_state_clear_file_primary_server(file);
         return 0;
     }
     case NS_JOURNAL_OP_DELETE_FILE:

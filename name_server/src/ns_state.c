@@ -431,15 +431,8 @@ static void ns_copy_summary(NsFile *file, const Nfs__FileSummary *src) {
     file->summary.updated_unix = src->updated_unix;
     file->summary.last_access_unix = src->last_access_unix;
     file->summary.version = src->version;
-    if (src->n_placements > 0 && src->placements) {
-        file->summary.placements = calloc(src->n_placements, sizeof(char *));
-        if (file->summary.placements) {
-            for (size_t i = 0; i < src->n_placements; ++i) {
-                file->summary.placements[i] = ns_strdup_checked(src->placements[i]);
-            }
-            file->summary.n_placements = src->n_placements;
-        }
-    }
+    file->summary.placements = NULL;
+    file->summary.n_placements = 0; /* placements are runtime-only and rebuilt from live SS state */
 }
 
 static int ns_state_load_users(NsState *state, const Ns__NsPersistentState *proto) {
@@ -566,16 +559,9 @@ static int ns_export_files(const NsState *state, NsStateProtoWrapper *wrapper) {
             file->summary->updated_unix = src->summary.updated_unix;
             file->summary->last_access_unix = src->summary.last_access_unix;
             file->summary->version = src->summary.version;
-            if (src->summary.n_placements > 0 && src->summary.placements) {
-                file->summary->placements = calloc(src->summary.n_placements, sizeof(char *));
-                if (!file->summary->placements) {
-                    return -1;
-                }
-                for (size_t j = 0; j < src->summary.n_placements; ++j) {
-                    file->summary->placements[j] = src->summary.placements[j];
-                }
-                file->summary->n_placements = src->summary.n_placements;
-            }
+            /* placements are runtime-only; omit from snapshot */
+            file->summary->placements = NULL;
+            file->summary->n_placements = 0;
         }
         wrapper->file_ptrs[i] = file;
     }

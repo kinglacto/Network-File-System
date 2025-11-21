@@ -50,6 +50,7 @@ void ss_context_request_shutdown(SsContext *ctx);
 int ss_context_is_shutting_down(const SsContext *ctx);
 int ss_sentence_lock_acquire(SsContext *ctx, uint64_t file_id, uint64_t sentence_id, const uint8_t corr_id[16], int fd);
 void ss_sentence_lock_release(SsContext *ctx, uint64_t file_id, uint64_t sentence_id, const uint8_t corr_id[16], int fd);
+void ss_sentence_lock_release_fd(SsContext *ctx, int fd);
 int ss_sentence_lock_has_file(SsContext *ctx, uint64_t file_id);
 void ss_context_set_ns_fd(SsContext *ctx, int fd);
 int ss_context_get_ns_fd(SsContext *ctx);

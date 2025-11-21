@@ -174,7 +174,6 @@ Snapshot APIs:
 - `original_sentence_text: string` (content of the sentence at BEGIN; empty string for append BEGIN)
 - `words: vector<string>` (current sentence words; built from `original_sentence_text` and updated by APPLY)
 - `user_id: u64`
-- `expected_version: u64`
 - `begin_wall_time: timestamp` (for idle timeout)
 
 The sentence linked list itself is **not** rebuilt while sessions exist for the file. Long-running maintenance jobs (like compaction) run only when there are no active `WriteSession`s or sentence locks for that file.
@@ -214,7 +213,7 @@ Control opcodes and behavior follow the HLD:
   - On boot, SS connects to NS control and sends `{ server_id?, ss_client_addr/port, ss_control_addr/port, initial FileSummary[] }`.
   - If `server_id` is persisted in `server.meta`, include it; otherwise set to `0` and accept the ID assigned by NS.
 - **OP_SS_HEARTBEAT**:
-  - Sent every 5 seconds with `{server_id, free_bytes, files_count, busy}`.
+  - Sent every 15 seconds by default (overridable via `HEARTBEAT` env) with `{server_id, free_bytes, files_count, busy}`.
   - `free_bytes` from `statfs(/var/ss/data)`.
   - Persist to `server.meta` on send.
 - **OP_SS_CREATE**:
@@ -302,11 +301,11 @@ All data-plane requests require ticket validation. Each TCP connection handles *
      - Acquire lock `(file_id, APPEND_SENTINEL)` for `(fd, CorrId)`.
      - Set `original_sentence_text = ""`.
 
-4. If `expected_version != 0` and `expected_version != current_version` from `.metadata`, respond `CONFLICT`.
+4. `expected_version` is **ignored** by the SS (it is accepted but never validated).
 5. Build `words` by splitting `original_sentence_text` into words (space-separated) as per §5.
 6. Allocate and store a `WriteSession` in `sessions[(fd, CorrId)]` with:
    - `file_id`, `is_append_mode`, `anchor_sentence_id` or `anchor_prev_sentence_id`,
-   - `original_sentence_text`, `words`, `user_id = ticket.user_id`, `expected_version`.
+   - `original_sentence_text`, `words`, `user_id = ticket.user_id`.
 7. Respond `ClientWriteBeginResp{status=OK}`.
 
 #### 7.3.2 APPLY (`OP_CLIENT_WRITE_APPLY`)

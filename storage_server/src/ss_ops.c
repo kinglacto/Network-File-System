@@ -19,6 +19,7 @@
 #include "ss_file_manager.h"
 #include "ss_layout.h"
 #include "ss_log.h"
+#include "ss_net.h"
 #include "ss_opcodes.h"
 #include "ss_transport.h"
 #include "ss_uuid.h"
@@ -48,7 +49,6 @@ typedef struct {
     uint64_t sentence_id;
     uint64_t prev_sentence_id;
     bool is_append;
-    uint64_t expected_version;
     uint64_t user_id;
     char **words;
     size_t word_count;
@@ -67,17 +67,27 @@ static int handle_checkpoint_list(SsContext *ctx, SsClientConn *conn, const SsFr
 static void send_file_update_notify(SsContext *ctx, FileState *state);
 
 static int validate_ticket(SsContext *ctx, const Nfs__Ticket *ticket, const char *op, FileState **state_out);
+static double elapsed_ms_since(const struct timespec *start);
+
+static double elapsed_ms_since(const struct timespec *start) {
+    if (!start) return 0.0;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    double sec = (double)(now.tv_sec - start->tv_sec);
+    double nsec = (double)(now.tv_nsec - start->tv_nsec) / 1e9;
+    return (sec + nsec) * 1000.0;
+}
 static int send_read_done(int fd, const uint8_t corr_id[16], uint32_t code, const char *msg, uint64_t version);
 static int send_stream_done(int fd, const uint8_t corr_id[16], uint32_t code, const char *msg, uint64_t version);
 static int send_checkpoint_view_done(int fd, const uint8_t corr_id[16], uint32_t code, const char *msg, uint64_t version);
-static void log_client_event(SsContext *ctx, const SsClientConn *conn, uint16_t opcode, const uint8_t corr_id[16], const Nfs__Ticket *ticket, uint32_t code, const char *result);
+static void log_client_event(SsContext *ctx, const SsClientConn *conn, uint16_t opcode, const uint8_t corr_id[16], const Nfs__Ticket *ticket, uint32_t code, const char *result, double latency_ms);
 static int ticket_requires_user(const Nfs__Ticket *ticket);
 static int write_session_init(WriteSession *session);
 static void write_session_reset(WriteSession *session);
-static int write_session_set_anchor(WriteSession *session, uint64_t file_id, FileState *state, uint64_t sentence_id, uint64_t prev_id, bool is_append, uint64_t expected_version, uint64_t user_id);
+static int write_session_set_anchor(WriteSession *session, uint64_t file_id, FileState *state, uint64_t sentence_id, uint64_t prev_id, bool is_append, uint64_t user_id);
 static int write_session_set_words_from_text(WriteSession *session, const char *text, size_t len);
 static int write_session_insert_tokens(WriteSession *session, uint32_t word_index, const char *content);
-static int perform_write_commit(SsContext *ctx, SsClientConn *conn, WriteSession *session, const uint8_t corr_id[16], uint64_t expected_version, const Nfs__Ticket *ticket);
+static int perform_write_commit(SsContext *ctx, SsClientConn *conn, WriteSession *session, const uint8_t corr_id[16], const Nfs__Ticket *ticket);
 static int tokenize_sentences(const char *text, size_t len, char ***sentences_out, size_t *count_out);
 static void free_sentence_array(char **arr, size_t count);
 static void dispose_sentence_nodes(SentenceNode **nodes, size_t count);
@@ -91,12 +101,18 @@ static int checkpoint_tag_valid(const char *tag);
 static int revert_from_bytes(FileState *state, const uint8_t *bytes, size_t len, uint64_t new_version);
 
 int ss_ops_handle_connection(SsContext *ctx, SsClientConn *conn) {
+    /* Prevent a stuck client from holding locks indefinitely (adjusted per-op below). */
+    ss_net_set_timeouts(conn->fd, 5000, 5000);
     SsFrameHeader hdr;
     uint8_t *payload = NULL;
     int rc = ss_transport_recv(conn->fd, &hdr, &payload);
     if (rc != 0) {
         free(payload);
         return rc;
+    }
+    if (hdr.opcode == OP_CLIENT_WRITE_BEGIN) {
+        /* Allow long-lived write sessions: 30 minutes. */
+        ss_net_set_timeouts(conn->fd, 1800000, 1800000);
     }
     if (!(hdr.flags & SS_FLAG_REQ)) {
         send_status_only(conn->fd, hdr.opcode, hdr.corr_id, SS_ERR_BAD_REQUEST, "Expected request");
@@ -138,6 +154,8 @@ int ss_ops_handle_connection(SsContext *ctx, SsClientConn *conn) {
 }
 
 static int handle_client_read(SsContext *ctx, SsClientConn *conn, const SsFrameHeader *hdr, uint8_t *payload) {
+    struct timespec op_start;
+    clock_gettime(CLOCK_MONOTONIC, &op_start);
     Nfs__ClientReadReq *req = nfs__client_read_req__unpack(NULL, hdr->payload_len, payload);
     if (!req) {
         return send_read_done(conn->fd, hdr->corr_id, SS_ERR_BAD_REQUEST, "Malformed payload", 0);
@@ -145,7 +163,7 @@ static int handle_client_read(SsContext *ctx, SsClientConn *conn, const SsFrameH
     FileState *state = NULL;
     uint32_t code = validate_ticket(ctx, req->ticket, "READ", &state);
     if (code != SS_ERR_OK) {
-        log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, code, "READ_FAIL");
+        log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, code, "READ_FAIL", elapsed_ms_since(&op_start));
         nfs__client_read_req__free_unpacked(req, NULL);
         return send_read_done(conn->fd, hdr->corr_id, code, "Ticket invalid", 0);
     }
@@ -157,11 +175,11 @@ static int handle_client_read(SsContext *ctx, SsClientConn *conn, const SsFrameH
         pthread_rwlock_unlock(&state->guard);
         pthread_mutex_lock(&state->state_lock);
         if (state->active_readers > 0) state->active_readers--;
-        pthread_mutex_unlock(&state->state_lock);
-        nfs__client_read_req__free_unpacked(req, NULL);
-        log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_INTERNAL, "READ_FAIL");
-        return send_read_done(conn->fd, hdr->corr_id, SS_ERR_INTERNAL, "Failed to load file", 0);
-    }
+            pthread_mutex_unlock(&state->state_lock);
+            nfs__client_read_req__free_unpacked(req, NULL);
+            log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_INTERNAL, "READ_FAIL", elapsed_ms_since(&op_start));
+            return send_read_done(conn->fd, hdr->corr_id, SS_ERR_INTERNAL, "Failed to load file", 0);
+        }
     SentenceNode *node = state->head;
     while (node) {
         char *buffer = NULL;
@@ -172,7 +190,7 @@ static int handle_client_read(SsContext *ctx, SsClientConn *conn, const SsFrameH
             if (state->active_readers > 0) state->active_readers--;
             pthread_mutex_unlock(&state->state_lock);
             nfs__client_read_req__free_unpacked(req, NULL);
-            log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_INTERNAL, "READ_FAIL");
+            log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_INTERNAL, "READ_FAIL", elapsed_ms_since(&op_start));
             return send_read_done(conn->fd, hdr->corr_id, SS_ERR_INTERNAL, "Slice read failure", state->metadata.version);
         }
         if (len > 0) {
@@ -200,12 +218,14 @@ static int handle_client_read(SsContext *ctx, SsClientConn *conn, const SsFrameH
     pthread_mutex_lock(&state->state_lock);
     if (state->active_readers > 0) state->active_readers--;
     pthread_mutex_unlock(&state->state_lock);
-    log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_OK, "READ_OK");
+    log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_OK, "READ_OK", elapsed_ms_since(&op_start));
     nfs__client_read_req__free_unpacked(req, NULL);
     return send_read_done(conn->fd, hdr->corr_id, SS_ERR_OK, "OK", version);
 }
 
 static int handle_client_stream(SsContext *ctx, SsClientConn *conn, const SsFrameHeader *hdr, uint8_t *payload) {
+    struct timespec op_start;
+    clock_gettime(CLOCK_MONOTONIC, &op_start);
     Nfs__ClientStreamReq *req = nfs__client_stream_req__unpack(NULL, hdr->payload_len, payload);
     if (!req) {
         return send_stream_done(conn->fd, hdr->corr_id, SS_ERR_BAD_REQUEST, "Malformed payload", 0);
@@ -213,7 +233,7 @@ static int handle_client_stream(SsContext *ctx, SsClientConn *conn, const SsFram
     FileState *state = NULL;
     uint32_t code = validate_ticket(ctx, req->ticket, "STREAM", &state);
     if (code != SS_ERR_OK) {
-        log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, code, "STREAM_FAIL");
+        log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, code, "STREAM_FAIL", elapsed_ms_since(&op_start));
         nfs__client_stream_req__free_unpacked(req, NULL);
         return send_stream_done(conn->fd, hdr->corr_id, code, "Ticket invalid", 0);
     }
@@ -227,7 +247,7 @@ static int handle_client_stream(SsContext *ctx, SsClientConn *conn, const SsFram
         if (state->active_readers > 0) state->active_readers--;
         pthread_mutex_unlock(&state->state_lock);
         nfs__client_stream_req__free_unpacked(req, NULL);
-        log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_INTERNAL, "STREAM_FAIL");
+        log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_INTERNAL, "STREAM_FAIL", elapsed_ms_since(&op_start));
         return send_stream_done(conn->fd, hdr->corr_id, SS_ERR_INTERNAL, "Failed to load file", 0);
     }
     SentenceNode *node = state->head;
@@ -241,7 +261,7 @@ static int handle_client_stream(SsContext *ctx, SsClientConn *conn, const SsFram
             pthread_mutex_unlock(&state->state_lock);
             nfs__client_stream_req__free_unpacked(req, NULL);
             free(buffer);
-            log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_INTERNAL, "STREAM_FAIL");
+            log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_INTERNAL, "STREAM_FAIL", elapsed_ms_since(&op_start));
             return send_stream_done(conn->fd, hdr->corr_id, SS_ERR_INTERNAL, "Slice read failure", state->metadata.version);
         }
         if (len > 0) {
@@ -281,25 +301,30 @@ static int handle_client_stream(SsContext *ctx, SsClientConn *conn, const SsFram
     pthread_mutex_lock(&state->state_lock);
     if (state->active_readers > 0) state->active_readers--;
     pthread_mutex_unlock(&state->state_lock);
-    log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_OK, "STREAM_OK");
+    log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_OK, "STREAM_OK", elapsed_ms_since(&op_start));
     nfs__client_stream_req__free_unpacked(req, NULL);
     return send_stream_done(conn->fd, hdr->corr_id, SS_ERR_OK, "OK", version);
 }
 
 static int handle_client_write(SsContext *ctx, SsClientConn *conn, const SsFrameHeader *hdr, uint8_t *payload) {
+    struct timespec op_start;
+    clock_gettime(CLOCK_MONOTONIC, &op_start);
+    int rc = 0;
     Nfs__ClientWriteBeginReq *req = nfs__client_write_begin_req__unpack(NULL, hdr->payload_len, payload);
     if (!req) {
         return send_status_only(conn->fd, OP_CLIENT_WRITE_BEGIN, hdr->corr_id, SS_ERR_BAD_REQUEST, "Malformed payload");
     }
+    uint64_t lock_target = 0;
+    int lock_acquired = 0;
     FileState *state = NULL;
     uint32_t code = validate_ticket(ctx, req->ticket, "WRITE", &state);
     if (code != SS_ERR_OK) {
-        log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, code, "WRITE_FAIL");
+        log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, code, "WRITE_FAIL", elapsed_ms_since(&op_start));
         nfs__client_write_begin_req__free_unpacked(req, NULL);
         return send_status_only(conn->fd, OP_CLIENT_WRITE_BEGIN, hdr->corr_id, code, "Ticket invalid");
     }
     if (!ticket_requires_user(req->ticket)) {
-        log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_BAD_REQUEST, "WRITE_FAIL");
+        log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_BAD_REQUEST, "WRITE_FAIL", elapsed_ms_since(&op_start));
         nfs__client_write_begin_req__free_unpacked(req, NULL);
         return send_status_only(conn->fd, OP_CLIENT_WRITE_BEGIN, hdr->corr_id, SS_ERR_BAD_REQUEST, "User required");
     }
@@ -315,9 +340,8 @@ static int handle_client_write(SsContext *ctx, SsClientConn *conn, const SsFrame
         nfs__client_write_begin_req__free_unpacked(req, NULL);
         return send_status_only(conn->fd, OP_CLIENT_WRITE_BEGIN, hdr->corr_id, SS_ERR_BAD_REQUEST, "Sentence index out of range");
     }
-    uint64_t lock_target = 0;
-    SentenceNode *target = NULL;
     uint64_t prev_id = 0;
+    uint64_t target_sentence_id = 0;
     bool is_append = false;
     if (sentence_number == state->sentence_count + 1) {
         is_append = true;
@@ -326,32 +350,45 @@ static int handle_client_write(SsContext *ctx, SsClientConn *conn, const SsFrame
             prev_id = state->tail->sentence_id;
         }
     } else {
-        target = ss_file_select_kth(state, sentence_number);
+        SentenceNode *target = ss_file_select_kth(state, sentence_number);
         if (!target) {
             pthread_rwlock_unlock(&state->guard);
             nfs__client_write_begin_req__free_unpacked(req, NULL);
             return send_status_only(conn->fd, OP_CLIENT_WRITE_BEGIN, hdr->corr_id, SS_ERR_INTERNAL, "Sentence missing");
         }
-        lock_target = target->sentence_id;
+        target_sentence_id = target->sentence_id;
+        lock_target = target_sentence_id;
     }
     pthread_rwlock_unlock(&state->guard);
     if (ss_sentence_lock_acquire(ctx, req->ticket->file_id, lock_target, hdr->corr_id, conn->fd) != 0) {
         nfs__client_write_begin_req__free_unpacked(req, NULL);
         return send_status_only(conn->fd, OP_CLIENT_WRITE_BEGIN, hdr->corr_id, SS_ERR_FILE_LOCKED, "Sentence locked");
     }
+    lock_acquired = 1;
     WriteSession session;
     write_session_init(&session);
-    write_session_set_anchor(&session, req->ticket->file_id, state, is_append ? 0 : target ? target->sentence_id : 0, prev_id, is_append, req->expected_version, req->ticket->user_id);
+    write_session_set_anchor(&session, req->ticket->file_id, state, is_append ? 0 : target_sentence_id, prev_id, is_append, req->ticket->user_id);
     if (!is_append) {
+        pthread_rwlock_rdlock(&state->guard);
+        SentenceNode *locked = ss_file_find_sentence(state, target_sentence_id);
+        if (!locked) {
+            pthread_rwlock_unlock(&state->guard);
+            ss_sentence_lock_release(ctx, req->ticket->file_id, lock_target, hdr->corr_id, conn->fd);
+            write_session_reset(&session);
+            nfs__client_write_begin_req__free_unpacked(req, NULL);
+            return send_status_only(conn->fd, OP_CLIENT_WRITE_BEGIN, hdr->corr_id, SS_ERR_CONFLICT, "Sentence missing");
+        }
         char *text = NULL;
         size_t len = 0;
-        if (ss_file_read_slice(state, target, &text, &len) != 0) {
+        if (ss_file_read_slice(state, locked, &text, &len) != 0) {
+            pthread_rwlock_unlock(&state->guard);
             free(text);
             ss_sentence_lock_release(ctx, req->ticket->file_id, lock_target, hdr->corr_id, conn->fd);
             write_session_reset(&session);
             nfs__client_write_begin_req__free_unpacked(req, NULL);
             return send_status_only(conn->fd, OP_CLIENT_WRITE_BEGIN, hdr->corr_id, SS_ERR_INTERNAL, "Read sentence failed");
         }
+        pthread_rwlock_unlock(&state->guard);
         if (write_session_set_words_from_text(&session, text, len) != 0) {
             ss_sentence_lock_release(ctx, req->ticket->file_id, lock_target, hdr->corr_id, conn->fd);
             write_session_reset(&session);
@@ -373,64 +410,60 @@ static int handle_client_write(SsContext *ctx, SsClientConn *conn, const SsFrame
         uint8_t *next_payload = NULL;
         if (ss_transport_recv(conn->fd, &next_hdr, &next_payload) != 0) {
             free(next_payload);
-            ss_sentence_lock_release(ctx, req->ticket->file_id, lock_target, hdr->corr_id, conn->fd);
-            write_session_reset(&session);
-            nfs__client_write_begin_req__free_unpacked(req, NULL);
-            return -1;
+            rc = -1;
+            goto cleanup;
         }
         if (!(next_hdr.flags & SS_FLAG_REQ) || memcmp(next_hdr.corr_id, hdr->corr_id, 16) != 0) {
             free(next_payload);
-            ss_sentence_lock_release(ctx, req->ticket->file_id, lock_target, hdr->corr_id, conn->fd);
-            write_session_reset(&session);
-            nfs__client_write_begin_req__free_unpacked(req, NULL);
-            return send_status_only(conn->fd, next_hdr.opcode, next_hdr.corr_id, SS_ERR_BAD_REQUEST, "CorrId mismatch");
+            rc = send_status_only(conn->fd, next_hdr.opcode, next_hdr.corr_id, SS_ERR_BAD_REQUEST, "CorrId mismatch");
+            goto cleanup;
         }
         if (next_hdr.opcode == OP_CLIENT_WRITE_APPLY) {
             Nfs__ClientWriteApplyReq *apply = nfs__client_write_apply_req__unpack(NULL, next_hdr.payload_len, next_payload);
             if (!apply) {
                 free(next_payload);
-                ss_sentence_lock_release(ctx, req->ticket->file_id, lock_target, hdr->corr_id, conn->fd);
-                write_session_reset(&session);
-                nfs__client_write_begin_req__free_unpacked(req, NULL);
-                return send_status_only(conn->fd, OP_CLIENT_WRITE_APPLY, next_hdr.corr_id, SS_ERR_BAD_REQUEST, "Malformed APPLY");
+                rc = send_status_only(conn->fd, OP_CLIENT_WRITE_APPLY, next_hdr.corr_id, SS_ERR_BAD_REQUEST, "Malformed APPLY");
+                goto cleanup;
             }
             uint32_t idx = apply->word_index;
             if (idx < 1 || idx > session.word_count + 1) {
                 nfs__client_write_apply_req__free_unpacked(apply, NULL);
                 free(next_payload);
-                ss_sentence_lock_release(ctx, req->ticket->file_id, lock_target, hdr->corr_id, conn->fd);
-                write_session_reset(&session);
-                nfs__client_write_begin_req__free_unpacked(req, NULL);
-                return send_status_only(conn->fd, OP_CLIENT_WRITE_APPLY, next_hdr.corr_id, SS_ERR_BAD_REQUEST, "Index out of range");
+                rc = send_status_only(conn->fd, OP_CLIENT_WRITE_APPLY, next_hdr.corr_id, SS_ERR_BAD_REQUEST, "Index out of range");
+                goto cleanup;
             }
             write_session_insert_tokens(&session, idx, apply->content ? apply->content : "");
             nfs__client_write_apply_req__free_unpacked(apply, NULL);
-            send_status_only(conn->fd, OP_CLIENT_WRITE_APPLY, next_hdr.corr_id, SS_ERR_OK, "OK");
+            if (send_status_only(conn->fd, OP_CLIENT_WRITE_APPLY, next_hdr.corr_id, SS_ERR_OK, "OK") != 0) {
+                free(next_payload);
+                rc = -1;
+                goto cleanup;
+            }
         } else if (next_hdr.opcode == OP_CLIENT_WRITE_COMMIT) {
             Nfs__ClientWriteCommitReq *commit = nfs__client_write_commit_req__unpack(NULL, next_hdr.payload_len, next_payload);
-            int rc = perform_write_commit(ctx, conn, &session, hdr->corr_id, req->expected_version, req->ticket);
+            rc = perform_write_commit(ctx, conn, &session, hdr->corr_id, req->ticket);
             nfs__client_write_commit_req__free_unpacked(commit, NULL);
             free(next_payload);
-            ss_sentence_lock_release(ctx, req->ticket->file_id, lock_target, hdr->corr_id, conn->fd);
-            write_session_reset(&session);
-            nfs__client_write_begin_req__free_unpacked(req, NULL);
-            return rc;
+            goto cleanup;
         } else {
             free(next_payload);
-            ss_sentence_lock_release(ctx, req->ticket->file_id, lock_target, hdr->corr_id, conn->fd);
-            write_session_reset(&session);
-            nfs__client_write_begin_req__free_unpacked(req, NULL);
-            return send_status_only(conn->fd, next_hdr.opcode, next_hdr.corr_id, SS_ERR_BAD_REQUEST, "Unexpected opcode");
+            rc = send_status_only(conn->fd, next_hdr.opcode, next_hdr.corr_id, SS_ERR_BAD_REQUEST, "Unexpected opcode");
+            goto cleanup;
         }
         free(next_payload);
     }
-    ss_sentence_lock_release(ctx, req->ticket->file_id, lock_target, hdr->corr_id, conn->fd);
+cleanup:
+    if (lock_acquired) {
+        ss_sentence_lock_release(ctx, req->ticket->file_id, lock_target, hdr->corr_id, conn->fd);
+    }
     write_session_reset(&session);
     nfs__client_write_begin_req__free_unpacked(req, NULL);
-    return 0;
+    return rc;
 }
 
 static int handle_client_undo(SsContext *ctx, SsClientConn *conn, const SsFrameHeader *hdr, uint8_t *payload) {
+    struct timespec op_start;
+    clock_gettime(CLOCK_MONOTONIC, &op_start);
     Nfs__ClientUndoReq *req = nfs__client_undo_req__unpack(NULL, hdr->payload_len, payload);
     if (!req) {
         return send_status_only(conn->fd, OP_CLIENT_UNDO, hdr->corr_id, SS_ERR_BAD_REQUEST, "Malformed payload");
@@ -439,7 +472,7 @@ static int handle_client_undo(SsContext *ctx, SsClientConn *conn, const SsFrameH
     uint32_t code = validate_ticket(ctx, req->ticket, "UNDO", &state);
     if (code != SS_ERR_OK) {
         nfs__client_undo_req__free_unpacked(req, NULL);
-        log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, code, "UNDO_FAIL");
+        log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, code, "UNDO_FAIL", elapsed_ms_since(&op_start));
         return send_status_only(conn->fd, OP_CLIENT_UNDO, hdr->corr_id, code, "Ticket invalid");
     }
     if (ss_sentence_lock_has_file(ctx, state->file_id)) {
@@ -454,8 +487,18 @@ static int handle_client_undo(SsContext *ctx, SsClientConn *conn, const SsFrameH
         nfs__client_undo_req__free_unpacked(req, NULL);
         return send_status_only(conn->fd, OP_CLIENT_UNDO, hdr->corr_id, SS_ERR_CONFLICT, "No undo history");
     }
-    revert_from_bytes(state, journal.before_bytes, journal.before_size, journal.prior_version + 1);
-    ss_file_clear_journal(state);
+    if (revert_from_bytes(state, journal.before_bytes, journal.before_size, journal.prior_version + 1) != 0) {
+        pthread_rwlock_unlock(&state->guard);
+        ss_file_free_journal_record(&journal);
+        nfs__client_undo_req__free_unpacked(req, NULL);
+        return send_status_only(conn->fd, OP_CLIENT_UNDO, hdr->corr_id, SS_ERR_INTERNAL, "Revert failed");
+    }
+    if (ss_file_clear_journal(state) != 0) {
+        pthread_rwlock_unlock(&state->guard);
+        ss_file_free_journal_record(&journal);
+        nfs__client_undo_req__free_unpacked(req, NULL);
+        return send_status_only(conn->fd, OP_CLIENT_UNDO, hdr->corr_id, SS_ERR_INTERNAL, "Journal clear failed");
+    }
     uint64_t new_version = state->metadata.version;
     pthread_rwlock_unlock(&state->guard);
     ss_file_free_journal_record(&journal);
@@ -467,7 +510,7 @@ static int handle_client_undo(SsContext *ctx, SsClientConn *conn, const SsFrameH
     status.error_message = (char *)"OK";
     resp.status = &status;
     resp.new_version = new_version;
-    log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_OK, "UNDO_OK");
+    log_client_event(ctx, conn, hdr->opcode, hdr->corr_id, req->ticket, SS_ERR_OK, "UNDO_OK", elapsed_ms_since(&op_start));
     return ss_transport_send_proto(conn->fd, OP_CLIENT_UNDO, SS_FLAG_RESP, hdr->corr_id, &resp.base);
 }
 
@@ -582,6 +625,10 @@ static int handle_checkpoint_revert(SsContext *ctx, SsClientConn *conn, const Ss
         nfs__client_checkpoint_revert_req__free_unpacked(req, NULL);
         return send_status_only(conn->fd, OP_CLIENT_CHECKPOINT_REVERT, hdr->corr_id, SS_ERR_BAD_REQUEST, "Invalid tag");
     }
+    if (ss_sentence_lock_has_file(ctx, state->file_id)) {
+        nfs__client_checkpoint_revert_req__free_unpacked(req, NULL);
+        return send_status_only(conn->fd, OP_CLIENT_CHECKPOINT_REVERT, hdr->corr_id, SS_ERR_FILE_LOCKED, "File locked");
+    }
     char *data = NULL;
     size_t len = 0;
     if (handle_checkpoint_materialize(state, req->tag, &data, &len) != 0) {
@@ -589,10 +636,48 @@ static int handle_checkpoint_revert(SsContext *ctx, SsClientConn *conn, const Ss
         return send_status_only(conn->fd, OP_CLIENT_CHECKPOINT_REVERT, hdr->corr_id, SS_ERR_NOT_FOUND, "Checkpoint missing");
     }
     pthread_rwlock_wrlock(&state->guard);
-    revert_from_bytes(state, (uint8_t *)data, len, state->metadata.version + 1);
+    char *before = NULL;
+    size_t before_len = 0;
+    if (ss_file_materialize(state, &before, &before_len) != 0) {
+        pthread_rwlock_unlock(&state->guard);
+        free(data);
+        nfs__client_checkpoint_revert_req__free_unpacked(req, NULL);
+        return send_status_only(conn->fd, OP_CLIENT_CHECKPOINT_REVERT, hdr->corr_id, SS_ERR_INTERNAL, "Materialize failed");
+    }
+    SsJournalRecord journal = {
+        .state = SS_JOURNAL_PREPARED,
+        .file_id = state->file_id,
+        .prior_version = state->metadata.version,
+        .ts_unix = time(NULL),
+        .user_id = req->ticket ? req->ticket->user_id : 0,
+        .before_size = before_len,
+        .before_bytes = (uint8_t *)before
+    };
+    if (ss_file_write_journal(state, &journal) != 0) {
+        pthread_rwlock_unlock(&state->guard);
+        free(data);
+        ss_file_free_journal_record(&journal);
+        nfs__client_checkpoint_revert_req__free_unpacked(req, NULL);
+        return send_status_only(conn->fd, OP_CLIENT_CHECKPOINT_REVERT, hdr->corr_id, SS_ERR_INTERNAL, "Journal write failed");
+    }
+    if (revert_from_bytes(state, (uint8_t *)data, len, state->metadata.version + 1) != 0) {
+        pthread_rwlock_unlock(&state->guard);
+        free(data);
+        ss_file_free_journal_record(&journal);
+        nfs__client_checkpoint_revert_req__free_unpacked(req, NULL);
+        return send_status_only(conn->fd, OP_CLIENT_CHECKPOINT_REVERT, hdr->corr_id, SS_ERR_INTERNAL, "Revert failed");
+    }
+    if (ss_file_mark_journal_committed(state) != 0) {
+        pthread_rwlock_unlock(&state->guard);
+        free(data);
+        ss_file_free_journal_record(&journal);
+        nfs__client_checkpoint_revert_req__free_unpacked(req, NULL);
+        return send_status_only(conn->fd, OP_CLIENT_CHECKPOINT_REVERT, hdr->corr_id, SS_ERR_INTERNAL, "Journal commit failed");
+    }
     send_file_update_notify(ctx, state);
     pthread_rwlock_unlock(&state->guard);
     free(data);
+    ss_file_free_journal_record(&journal);
     nfs__client_checkpoint_revert_req__free_unpacked(req, NULL);
     Nfs__ClientCheckpointRevertResp resp = NFS__CLIENT_CHECKPOINT_REVERT_RESP__INIT;
     Nfs__Status status = NFS__STATUS__INIT;
@@ -735,7 +820,7 @@ static int send_checkpoint_view_done(int fd, const uint8_t corr_id[16], uint32_t
     return ss_transport_send_proto(fd, OP_CLIENT_CHECKPOINT_VIEW, SS_FLAG_RESP | (code ? SS_FLAG_ERROR : 0), corr_id, &done.base);
 }
 
-static void log_client_event(SsContext *ctx, const SsClientConn *conn, uint16_t opcode, const uint8_t corr_id[16], const Nfs__Ticket *ticket, uint32_t code, const char *result) {
+static void log_client_event(SsContext *ctx, const SsClientConn *conn, uint16_t opcode, const uint8_t corr_id[16], const Nfs__Ticket *ticket, uint32_t code, const char *result, double latency_ms) {
     char corr_buf[37];
     ss_uuid_to_string(corr_id, corr_buf);
     SsLogEntry entry = {
@@ -751,7 +836,7 @@ static void log_client_event(SsContext *ctx, const SsClientConn *conn, uint16_t 
         .source_port = conn->remote_port,
         .dest_addr = ctx->config.client_bind_addr,
         .dest_port = ctx->config.client_bind_port,
-        .latency_ms = 0.0,
+        .latency_ms = latency_ms,
         .error_code = code,
         .result = result
     };
@@ -794,13 +879,12 @@ static int write_session_reserve(WriteSession *session, size_t needed) {
     return 0;
 }
 
-static int write_session_set_anchor(WriteSession *session, uint64_t file_id, FileState *state, uint64_t sentence_id, uint64_t prev_id, bool is_append, uint64_t expected_version, uint64_t user_id) {
+static int write_session_set_anchor(WriteSession *session, uint64_t file_id, FileState *state, uint64_t sentence_id, uint64_t prev_id, bool is_append, uint64_t user_id) {
     session->file_id = file_id;
     session->state = state;
     session->sentence_id = sentence_id;
     session->prev_sentence_id = prev_id;
     session->is_append = is_append;
-    session->expected_version = expected_version;
     session->user_id = user_id;
     return 0;
 }
@@ -877,7 +961,9 @@ static int write_session_insert_tokens(WriteSession *session, uint32_t word_inde
     return 0;
 }
 
-static int perform_write_commit(SsContext *ctx, SsClientConn *conn, WriteSession *session, const uint8_t corr_id[16], uint64_t expected_version, const Nfs__Ticket *ticket) {
+static int perform_write_commit(SsContext *ctx, SsClientConn *conn, WriteSession *session, const uint8_t corr_id[16], const Nfs__Ticket *ticket) {
+    struct timespec op_start;
+    clock_gettime(CLOCK_MONOTONIC, &op_start);
     FileState *state = session->state;
     pthread_rwlock_wrlock(&state->guard);
     char *before_bytes = NULL;
@@ -946,6 +1032,7 @@ static int perform_write_commit(SsContext *ctx, SsClientConn *conn, WriteSession
         ss_file_free_journal_record(&journal);
         return send_status_only(conn->fd, OP_CLIENT_WRITE_COMMIT, corr_id, SS_ERR_INTERNAL, "Append open failed");
     }
+    uint64_t prev_append_size = state->append_size;
     uint64_t offset = state->append_size;
     for (size_t i = 0; i < sentence_count; ++i) {
         size_t len = strlen(sentences[i]);
@@ -963,6 +1050,15 @@ static int perform_write_commit(SsContext *ctx, SsClientConn *conn, WriteSession
         node->sentence_id = state->next_sentence_id++;
         nodes[i] = node;
         offset += len;
+    }
+    if (fsync(append_fd) != 0) {
+        close(append_fd);
+        free_sentence_array(sentences, sentence_count);
+        dispose_sentence_nodes(nodes, sentence_count);
+        state->append_size = prev_append_size;
+        pthread_rwlock_unlock(&state->guard);
+        ss_file_free_journal_record(&journal);
+        return send_status_only(conn->fd, OP_CLIENT_WRITE_COMMIT, corr_id, SS_ERR_INTERNAL, "Append fsync failed");
     }
     state->append_size = offset;
     close(append_fd);
@@ -1004,7 +1100,11 @@ static int perform_write_commit(SsContext *ctx, SsClientConn *conn, WriteSession
     state->metadata.last_access_unix = state->metadata.updated_unix;
     ss_file_save_metadata(state);
     ss_file_snapshot_idx(state);
-    ss_file_mark_journal_committed(state);
+    if (ss_file_mark_journal_committed(state) != 0) {
+        ss_file_free_journal_record(&journal);
+        pthread_rwlock_unlock(&state->guard);
+        return send_status_only(conn->fd, OP_CLIENT_WRITE_COMMIT, corr_id, SS_ERR_INTERNAL, "Journal commit failed");
+    }
     send_file_update_notify(ctx, state);
     ss_file_free_journal_record(&journal);
     uint64_t new_version = state->metadata.version;
@@ -1015,7 +1115,7 @@ static int perform_write_commit(SsContext *ctx, SsClientConn *conn, WriteSession
     status.error_message = (char *)"OK";
     resp.status = &status;
     resp.new_version = new_version;
-    log_client_event(ctx, conn, OP_CLIENT_WRITE_COMMIT, corr_id, ticket, SS_ERR_OK, "WRITE_COMMIT_OK");
+    log_client_event(ctx, conn, OP_CLIENT_WRITE_COMMIT, corr_id, ticket, SS_ERR_OK, "WRITE_COMMIT_OK", elapsed_ms_since(&op_start));
     return ss_transport_send_proto(conn->fd, OP_CLIENT_WRITE_COMMIT, SS_FLAG_RESP, corr_id, &resp.base);
 }
 
@@ -1301,8 +1401,11 @@ static int revert_from_bytes(FileState *state, const uint8_t *bytes, size_t len,
 }
 
 static void send_file_update_notify(SsContext *ctx, FileState *state) {
-    int fd = ss_context_get_ns_fd(ctx);
+    int fd;
+    pthread_mutex_lock(&ctx->ns_send_lock);
+    fd = ctx->ns_control_fd;
     if (fd < 0) {
+        pthread_mutex_unlock(&ctx->ns_send_lock);
         return;
     }
     Nfs__SsFileUpdateNotify notify = NFS__SS_FILE_UPDATE_NOTIFY__INIT;
@@ -1323,4 +1426,26 @@ static void send_file_update_notify(SsContext *ctx, FileState *state) {
     uint8_t corr_id[16];
     ss_uuid_v4(corr_id);
     ss_transport_send_proto(fd, OP_SS_FILE_UPDATE_NOTIFY, SS_FLAG_REQ, corr_id, &notify.base);
+    pthread_mutex_unlock(&ctx->ns_send_lock);
+
+    char corr_buf[37];
+    ss_uuid_to_string(corr_id, corr_buf);
+    SsLogEntry entry = {
+        .role = "SS",
+        .event = "ns-notify",
+        .corr_id = corr_buf,
+        .opcode = OP_SS_FILE_UPDATE_NOTIFY,
+        .opcode_name = ss_opcode_name(OP_SS_FILE_UPDATE_NOTIFY),
+        .user_id = 0,
+        .file_id = state->metadata.file_id,
+        .server_id = ss_context_get_server_id(ctx),
+        .source_addr = ctx->config.client_bind_addr,
+        .source_port = ctx->config.client_bind_port,
+        .dest_addr = ctx->config.ns_host,
+        .dest_port = ctx->config.ns_port,
+        .latency_ms = 0.0,
+        .error_code = SS_ERR_OK,
+        .result = "OK"
+    };
+    ss_log_write(&entry);
 }

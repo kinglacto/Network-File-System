@@ -12,8 +12,6 @@ Each process persists state in **its own working directory** (files, metadata, l
 
 **NOTE**: All code was AI-generated. This has been included here to ommit the need for adding headers everywhere. The development process involved high level and low level design docs written by us. All system design choices were made by us.
 
-**NOTE** Persistent debugging is turned off by default. See below for instructions to turn it on.
-
 ```
 repo/
   name_server/
@@ -24,6 +22,12 @@ ss_1/      # run storage server #1 here
 ss_2/
 client_1/
 ```
+
+## Behavioral notes (TA guidance applied)
+
+- `EXEC` commands run the fetched file via `/bin/sh` **without sandboxing or enforced time/CPU/memory limits**; output is streamed back verbatim. Safety was declared out of scope by the TAs.
+- `INFO <filename>` is deliberately allowed for any logged-in user (matching the ambiguity in `VIEW -a`); ACLs are still enforced for READ/WRITE/STREAM/UNDO/EXEC tickets.
+- Name Server logs every RX/TX with opcode name, corr_id, flags, status, and peer addresses by default to `logs/ns.log` plus stdout; no env toggle is needed.
 
 ## Build
 
@@ -76,7 +80,6 @@ You can tune runtime behavior without recompiling:
 | `NS_HEARTBEAT_INTERVAL`  | Override expected SS heartbeat period (seconds). Workers mark a server unhealthy if it is silent for `NS_HEARTBEAT_MISSES * NS_HEARTBEAT_INTERVAL`. |
 | `NS_HEARTBEAT_MISSES`    | Number of missed heartbeats tolerated before a server is treated as unavailable. |
 | `HEARTBEAT`              | Shortcut that sets both the interval and timeout (`timeout = 2 × HEARTBEAT`). Retained for compatibility; `NS_HEARTBEAT_*` is preferred. |
-| `VERBOSE_DEBUGGING`      | Set to `1` to dump every RX/TX frame header and payload (hex) to the NS log; `0` (default) keeps logging concise. |
 | `NS_LOG_PERSISTENT`      | When compiled without `-DNS_LOG_PERSISTENT=1`, log files truncate on start. Exporting `NS_LOG_PERSISTENT=1` forces append-only logging without recompiling. |
 
 ## Storage Server Environment Variables

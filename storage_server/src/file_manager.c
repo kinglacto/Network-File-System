@@ -207,6 +207,16 @@ int ss_file_state_ensure_loaded(FileState *state) {
             pthread_mutex_unlock(&state->state_lock);
             return -1;
         }
+        uint64_t words = 0, chars = 0, bytes = 0;
+        if (ss_file_recompute_counts(state, &words, &chars, &bytes) == 0) {
+            state->metadata.word_count = words;
+            state->metadata.char_count = chars;
+            state->metadata.size_bytes = bytes;
+            time_t now = time(NULL);
+            state->metadata.updated_unix = now;
+            state->metadata.last_access_unix = now;
+            ss_file_save_metadata(state);
+        }
     }
     state->loaded = 1;
     pthread_mutex_unlock(&state->state_lock);

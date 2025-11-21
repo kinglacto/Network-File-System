@@ -67,6 +67,7 @@ int ss_context_set_server_id(SsContext *ctx, uint64_t server_id) {
     }
     pthread_mutex_lock(&ctx->meta_lock);
     ctx->server_id = server_id;
+    ctx->meta.server_id = server_id;
     pthread_mutex_unlock(&ctx->meta_lock);
     return 0;
 }
@@ -178,6 +179,30 @@ void ss_sentence_lock_release(SsContext *ctx, uint64_t file_id, uint64_t sentenc
         }
         prev = cur;
         cur = cur->next;
+    }
+    pthread_mutex_unlock(&ctx->sentence_locks.mutex);
+}
+
+void ss_sentence_lock_release_fd(SsContext *ctx, int fd) {
+    if (!ctx) {
+        return;
+    }
+    pthread_mutex_lock(&ctx->sentence_locks.mutex);
+    SentenceLockEntry *prev = NULL;
+    SentenceLockEntry *cur = ctx->sentence_locks.head;
+    while (cur) {
+        SentenceLockEntry *next = cur->next;
+        if (cur->fd == fd) {
+            if (prev) {
+                prev->next = next;
+            } else {
+                ctx->sentence_locks.head = next;
+            }
+            free(cur);
+        } else {
+            prev = cur;
+        }
+        cur = next;
     }
     pthread_mutex_unlock(&ctx->sentence_locks.mutex);
 }

@@ -46,18 +46,12 @@
 #define NS_INFO_CACHE_CAPACITY 128
 
 #ifndef NS_HEARTBEAT_INTERVAL_DEFAULT
-#define NS_HEARTBEAT_INTERVAL_DEFAULT 5
+#define NS_HEARTBEAT_INTERVAL_DEFAULT 15
 #endif
 
 #ifndef NS_HEARTBEAT_MISSES_DEFAULT
-#define NS_HEARTBEAT_MISSES_DEFAULT 3
+#define NS_HEARTBEAT_MISSES_DEFAULT 2
 #endif
-
-#ifndef NS_VERBOSE_DEBUG_DEFAULT
-#define NS_VERBOSE_DEBUG_DEFAULT 0
-#endif
-
-#define NS_VERBOSE_DUMP_LIMIT 1024
 
 #define NS_OPCODE_REGISTER 0x0001
 #define NS_OPCODE_LOGIN 0x0002
@@ -309,7 +303,6 @@ static void ns_runtime_destroy_tables(NsRuntime *runtime);
 static void ns_runtime_free_struct(NsRuntime *runtime);
 static void ns_runtime_clear_active_user(NsRuntime *runtime, uint64_t user_id, NsConn *conn);
 static const char *ns_opcode_name(uint16_t opcode);
-static void ns_runtime_seed_file_locations(NsRuntime *runtime);
 
 struct NsRuntime {
     NsConfig *config;
@@ -324,7 +317,6 @@ struct NsRuntime {
     pthread_t maintenance_thread;
     bool maintenance_running;
     bool shutting_down;
-    bool verbose_debug;
     NsWorkerPool client_pool;
     NsWorkerPool ss_pool;
     pthread_mutex_t servers_mu;
@@ -380,42 +372,6 @@ static uint64_t ns_parse_server_label(const char *label) {
         return 0;
     }
     return (uint64_t)value;
-}
-
-static void ns_runtime_seed_file_locations(NsRuntime *runtime) {
-    if (!runtime || !runtime->state) {
-        return;
-    }
-    pthread_rwlock_rdlock(&runtime->state_lock);
-    size_t total = runtime->state->files.len;
-    if (total == 0) {
-        pthread_rwlock_unlock(&runtime->state_lock);
-        return;
-    }
-    NsPlacementSeed *seeds = calloc(total, sizeof(NsPlacementSeed));
-    if (!seeds) {
-        pthread_rwlock_unlock(&runtime->state_lock);
-        return;
-    }
-    size_t count = 0;
-    for (size_t i = 0; i < runtime->state->files.len; ++i) {
-        NsFile *file = runtime->state->files.items[i];
-        if (!file || file->summary.n_placements == 0 || !file->summary.placements) {
-            continue;
-        }
-        uint64_t server_id = ns_parse_server_label(file->summary.placements[0]);
-        if (server_id == 0) {
-            continue;
-        }
-        seeds[count].file_id = file->file_id;
-        seeds[count].server_id = server_id;
-        count++;
-    }
-    pthread_rwlock_unlock(&runtime->state_lock);
-    for (size_t i = 0; i < count; ++i) {
-        ns_runtime_set_file_location(runtime, seeds[i].file_id, seeds[i].server_id);
-    }
-    free(seeds);
 }
 
 static uint32_t ns_client_check_session(NsConn *conn, char *msg, size_t msg_len) {
@@ -544,9 +500,6 @@ static void ns_runtime_log_frame(NsRuntime *runtime, NsConn *conn, const uint8_t
                                  uint32_t status_code, uint64_t file_id_hint,
                                  uint64_t server_id_hint) {
     if (!runtime || !runtime->logger) {
-        return;
-    }
-    if (!runtime->verbose_debug) {
         return;
     }
     char corr_buf[37];
@@ -1753,34 +1706,6 @@ static void ns_runtime_free_struct(NsRuntime *runtime) {
     free(runtime);
 }
 
-static void ns_log_payload_hex(NsRuntime *runtime, uint16_t opcode,
-                               const uint8_t *payload, size_t len) {
-    if (!runtime || !runtime->verbose_debug || !payload || len == 0) {
-        return;
-    }
-    size_t limit = len;
-    bool truncated = false;
-    if (limit > NS_VERBOSE_DUMP_LIMIT) {
-        limit = NS_VERBOSE_DUMP_LIMIT;
-        truncated = true;
-    }
-    size_t buf_len = (limit * 2) + 1;
-    char *hex = malloc(buf_len);
-    if (!hex) {
-        return;
-    }
-    static const char hexchars[] = "0123456789abcdef";
-    for (size_t i = 0; i < limit; ++i) {
-        hex[i * 2] = hexchars[(payload[i] >> 4) & 0xF];
-        hex[i * 2 + 1] = hexchars[payload[i] & 0xF];
-    }
-    hex[limit * 2] = '\0';
-    NS_LOG_INFO(runtime->logger,
-                "TX payload opcode=0x%04x bytes=%zu%s data=%s",
-                opcode, len, truncated ? " (truncated)" : "", hex);
-    free(hex);
-}
-
 static bool ns_addr_is_wildcard(const char *addr) {
     if (!addr || !*addr) {
         return true;
@@ -2203,9 +2128,6 @@ static int ns_conn_send_message(NsConn *conn, const uint8_t corr_id[16], uint16_
         protobuf_c_message_pack(message, buf + NS_FRAME_HEADER_LEN);
     }
     NsRuntime *runtime = (conn && conn->worker) ? conn->worker->runtime : NULL;
-    if (runtime && runtime->verbose_debug && payload_len > 0) {
-        ns_log_payload_hex(runtime, opcode, buf + NS_FRAME_HEADER_LEN, payload_len);
-    }
     char corr_buf[37];
     ns_corr_to_string(corr_id ? corr_id : (uint8_t[16]){0}, corr_buf);
     int rc = ns_conn_queue_bytes(conn, buf, total_len);
@@ -2450,6 +2372,9 @@ static void ns_worker_process_queue(NsWorker *worker) {
             }
         } else if (items->cmd == NS_WORK_CMD_SHUTDOWN) {
             worker->should_stop = true;
+            while (worker->conn_head) {
+                ns_worker_detach_conn(worker, worker->conn_head, "shutdown");
+            }
         } else if (items->cmd == NS_WORK_CMD_SEND_BYTES) {
             if (items->conn && items->send_buf && items->send_len) {
                 if (ns_conn_queue_bytes(items->conn, items->send_buf, items->send_len) != 0) {
@@ -2492,6 +2417,11 @@ static void *ns_worker_thread_main(void *arg) {
                     NsConn *conn = events[i].data.ptr;
                     ns_worker_handle_conn_event(worker, conn, events[i].events);
                 }
+            }
+        }
+        if (worker->should_stop && worker->conn_head) {
+            while (worker->conn_head) {
+                ns_worker_detach_conn(worker, worker->conn_head, "shutdown");
             }
         }
         if (worker->should_stop &&
@@ -4185,8 +4115,6 @@ int ns_runtime_start(NsRuntime **runtime_out, NsConfig *cfg, NsLogger *logger,
         ns_runtime_free_struct(runtime);
         return -1;
     }
-    ns_runtime_seed_file_locations(runtime);
-    runtime->verbose_debug = NS_VERBOSE_DEBUG_DEFAULT ? true : false;
     runtime->pending_head = NULL;
     runtime->exec_head = NULL;
 
@@ -4220,19 +4148,6 @@ int ns_runtime_start(NsRuntime **runtime_out, NsConfig *cfg, NsLogger *logger,
     }
     runtime->heartbeat_timeout = (uint32_t)timeout;
 
-    const char *verbose_env = getenv("VERBOSE_DEBUGGING");
-    if (verbose_env && *verbose_env) {
-        if (strcmp(verbose_env, "1") == 0) {
-            runtime->verbose_debug = true;
-        } else if (strcmp(verbose_env, "0") == 0) {
-            runtime->verbose_debug = false;
-        } else {
-            NS_LOG_WARN(logger, "Ignoring invalid VERBOSE_DEBUGGING value: %s", verbose_env);
-        }
-    }
-    if (runtime->verbose_debug) {
-        NS_LOG_INFO(logger, "Verbose debugging enabled (will log frame payloads)");
-    }
     const char *hb_env = getenv("HEARTBEAT");
     if (hb_env && *hb_env) {
         char *end = NULL;

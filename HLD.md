@@ -172,6 +172,7 @@ Opcode space is partitioned:
 ### 6.1 Structured logs
 
 All components MUST log per-request lines with at least: timestamp, side (NS/SS/Client), `corr_id`, opcode name/number, user (if any), `file_id` (if any), `server_id` (if any), source IP/port, destination IP/port, latency, result.
+To keep default runs quiet, the Name Server emits concise event lines; full frame-level dumps (payload/headers) are available when `VERBOSE_DEBUGGING=1` is set in the environment.
 
 ### 6.2 Error codes (universal and **extensible**)
 
@@ -592,6 +593,7 @@ Same as READ but opcode `OP_CLIENT_STREAM`; SS sends `ClientStreamWord` every **
 ### 15.7 EXEC
 
 * `EXEC <filename>` → NS fetches `file_id` from SS using `OP_SS_FETCH_FILE` (chunks) and executes; returns output verbatim.
+* Execution is **not sandboxed or time-limited** in this implementation; it runs via `/bin/sh` with the fetched content and streams stdout/stderr back to the client. This aligns with TA guidance that EXEC safety is out of scope.
 
 ### 15.8 METADATA AFTER CHANGE
 

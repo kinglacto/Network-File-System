@@ -179,7 +179,7 @@ static int write_server_meta_file(const char *path, const SsServerMeta *meta) {
             "  \"used_bytes\": %llu,\n"
             "  \"busy\": %llu\n"
             "}\n",
-            (unsigned long long)0,
+            (unsigned long long)meta->server_id,
             (unsigned long long)meta->free_bytes,
             (unsigned long long)meta->used_bytes,
             (unsigned long long)meta->busy);

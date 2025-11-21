@@ -190,5 +190,6 @@ static void *temp_worker_main(void *arg) {
 static void ss_handle_client_connection(SsContext *ctx, SsClientConn *conn) {
     ss_context_mark_busy(ctx);
     ss_ops_handle_connection(ctx, conn);
+    ss_sentence_lock_release_fd(ctx, conn->fd);  // safety net: drop any locks held by this socket
     ss_context_mark_idle(ctx);
 }
